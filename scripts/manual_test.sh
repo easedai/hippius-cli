@@ -2913,6 +2913,10 @@ sandbox_dry_runs() {
     -- hipc --output text sandbox forward "$sandbox" 8080:8000 --owner-key-file "$key" --dry-run
   step dry-run ok "Preview a longer lifetime" "see the request; the added time is billed" \
     -- hipc --output text sandbox extend "$sandbox" --ttl "$SANDBOX_TTL" --yes --dry-run
+  step dry-run ok "Preview pausing a persistent sandbox" "see the request; nothing is paused" \
+    -- hipc --output text sandbox stop "$sandbox" --yes --dry-run
+  step dry-run ok "Preview resuming a persistent sandbox" "see the request; nothing is resumed" \
+    -- hipc --output text sandbox start "$sandbox" --yes --dry-run
   step dry-run ok "Preview destroying the sandbox" "see the request; nothing is destroyed" \
     -- hipc --output text sandbox delete "$sandbox" --yes --dry-run
   step dry-run ok "Preview verifying a receipt" \
@@ -4190,7 +4194,16 @@ compute app-engine verify-quote: verifies a recorded workload quote from /run/hi
 compute app-engine apps verify: challenges a running SEV-SNP app VM over RA-TLS or HTTP; the script launches no App Engine VM
 compute app-engine apps logs: reads container logs over verified RA-TLS with the owner private key; the script launches no App Engine VM
 compute app-engine apps push-secrets: provisions owner-held secrets over verified RA-TLS to an awaiting app VM; the script has no App Engine write tier
-compute app-engine apps update: replaces the compose or the secrets of a running app and restarts its VM; the script has no App Engine write tier'
+compute app-engine apps update: replaces the compose or the secrets of a running app and restarts its VM; the script has no App Engine write tier
+compute seal init: creates a local encrypted customer-key seal vault and 24-word recovery phrase; the local seal vault is covered by the test suite
+compute seal restore: restores a local seal vault from a 24-word recovery phrase; the local seal vault is covered by the test suite
+compute seal backup-check: verifies a 24-word recovery phrase against the local seal vault; the local seal vault is covered by the test suite
+compute seal status: reads the local seal vault and anti-rollback state files; the local seal vault is covered by the test suite
+compute seal derive-luks-key: derives a VM disk key offline from the local seal vault; the local seal vault is covered by the test suite
+compute seal approve-reinit: resets a sealed VM'\''s local anti-rollback volume stamp floor; the local seal vault is covered by the test suite
+compute seal agent: runs the local auto-unlock guardian loop for sealed VMs; the script launches no sealed VM
+compute vms unlock: verifies SEV-SNP attestation and releases a customer-held disk key over the guardian WebSocket relay; the script launches no sealed VM
+compute backups export: downloads and verifies encrypted VM backup disk artifacts into a local directory; the script takes no VM backup'
 
 if [[ $EXCLUDED_ONLY == 1 ]]; then
   printf '%s\n' "$EXCLUDED"

@@ -702,6 +702,8 @@ scenario sandbox: confidential sandboxes: the reads and every dry run; one is la
   [dry-run] hipc --output text sandbox rm <sandbox> /workspace/hipc-manual.txt --owner-key-file ~/sandbox-owner.key --dry-run
   [dry-run] hipc --output text sandbox forward <sandbox> 8080:8000 --owner-key-file ~/sandbox-owner.key --dry-run
   [dry-run] hipc --output text sandbox extend <sandbox> --ttl 600 --yes --dry-run
+  [dry-run] hipc --output text sandbox stop <sandbox> --yes --dry-run
+  [dry-run] hipc --output text sandbox start <sandbox> --yes --dry-run
   [dry-run] hipc --output text sandbox delete <sandbox> --yes --dry-run
   [dry-run] hipc --output text sandbox verify-receipt --receipt-file ~/receipt.json --dry-run
   [check] no step output holds the owner key
