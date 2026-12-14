@@ -22,6 +22,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versio
 - A config file its owner made read-only (`chmod 400`) is refused with `usage` and a `chmod 600` hint instead of being replaced by the next write without a word; `hipc s3 configure` holds the AWS files to the same rule, and checks both before writing either (#180).
 - `hipc auth login --web` checks that the config file can be locked and written before it starts the sign-in, so an unwritable `~/.hippius` exits 2 `usage` with its `chmod` hint and no token is minted. A store that still fails after approval keeps the store's hint (and its code, except `usage`, which becomes `internal`, since a token was minted), and a token stored meanwhile is reported as changed "while the sign-in waited" (#152).
 - `hipc auth login --web` no longer waits for the browser opener to exit before it polls: the opener runs in the background, a failure it reports within 2 seconds is still noted, and a foreground opener no longer makes the sign-in expire (#151).
+- On macOS, a sandbox or VM SSH tunnel whose server reset the connection (for example, closed it with a heartbeat or pong unread) failed with `Invalid argument (os error 22)`, because macOS refuses to set a timeout on a reset socket. It now reports the end or the reset, as on Linux (hippius-cli#199).
 
 ## [0.27.0] - 2026-12-14
 
