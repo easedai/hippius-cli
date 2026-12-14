@@ -245,12 +245,6 @@ fn run_with_connect_and_ssh(
 ) -> Result<Printed> {
     validate_convert_flags(args)?;
     let explicit_ssh = load_explicit_ssh_identity(args.ssh_identity_file.as_deref())?;
-    let owner_key = if args.skip_files {
-        None
-    } else {
-        let loaded = SandboxOwnerKey::load_existing(args.owner_key_file.as_deref(), home_dir());
-        Some(loaded?)
-    };
     let guardian_pk = if args.sealed {
         Some(load_vault_pubkey_for_launch()?)
     } else {
@@ -277,6 +271,14 @@ fn run_with_connect_and_ssh(
             return build_convert_dry_run(ctx, &client, args, (&get_req, &draft_convert));
         }
         Write::Checked(c) => c,
+    };
+    // A dry run sends nothing to the agent, so only a real run needs the owner key; it is read
+    // before the question, as every local check is (tenet 5).
+    let owner_key = if args.skip_files {
+        None
+    } else {
+        let loaded = SandboxOwnerKey::load_existing(args.owner_key_file.as_deref(), home_dir());
+        Some(loaded?)
     };
     let confirm_res = ctx.confirm_write(
         checked,
