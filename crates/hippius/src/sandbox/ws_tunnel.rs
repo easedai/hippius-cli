@@ -193,7 +193,7 @@ impl WsByteStream {
     /// auth/rate-limit/timeout/unavailable [`Error`] if TLS, HTTP upgrade, or server readiness
     /// fails.
     pub fn connect(ws_url: &str, ticket: &str, deadline: Instant) -> Result<Self> {
-        let config = tunnel_config()?;
+        let config = tunnel_config(ws_url, proxy_from_env)?;
         Self::connect_with_config(
             (ws_url, ticket, None),
             deadline,
@@ -217,7 +217,7 @@ impl WsByteStream {
         api_origin_url: &str,
         deadline: Instant,
     ) -> Result<Self> {
-        let config = tunnel_config()?;
+        let config = tunnel_config(ws_url, proxy_from_env)?;
         Self::connect_with_config(
             (ws_url, ticket, Some(api_origin_url)),
             deadline,
@@ -241,7 +241,7 @@ impl WsByteStream {
         api_origin_url: &str,
         deadline: Instant,
     ) -> Result<Self> {
-        let config = tunnel_config()?;
+        let config = tunnel_config(ws_url, proxy_from_env)?;
         Self::connect_with_config_inner(
             (ws_url, ticket, Some(api_origin_url), true, true),
             deadline,
@@ -266,7 +266,7 @@ impl WsByteStream {
         api_origin_url: &str,
         deadline: Instant,
     ) -> Result<Self> {
-        let config = tunnel_config()?;
+        let config = tunnel_config(ws_url, proxy_from_env)?;
         Self::connect_with_config_inner(
             (ws_url, ticket, Some(api_origin_url), false, false),
             deadline,
@@ -1360,15 +1360,23 @@ fn dial_tunnel_host(parsed: &ParsedWsUrl, deadline: Instant) -> Result<(TcpStrea
     dial(&resolved, deadline, &target)
 }
 
-/// The settings of a tunnel connection: the proxy the API client uses for an `https` origin,
-/// `NO_PROXY` included, and its user agent on the proxy's `CONNECT`.
+/// The settings of the tunnel connection to `ws_url`: the proxy the API client uses for an
+/// `https` origin, `NO_PROXY` included, and its user agent on the proxy's `CONNECT`. A loopback
+/// `ws://` URL goes direct, so `proxy_from_env` is not asked for one.
 ///
 /// # Errors
 ///
 /// `usage` when a proxy variable names a proxy `hipc` does not use, as [`proxy_from_env`] says.
-fn tunnel_config() -> Result<ureq::config::Config> {
+fn tunnel_config(
+    ws_url: &str,
+    proxy_from_env: impl FnOnce() -> Result<Option<ureq::Proxy>>,
+) -> Result<ureq::config::Config> {
+    let is_plain = ws_url
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("ws://"));
+    let proxy = if is_plain { None } else { proxy_from_env()? };
     Ok(ureq::config::Config::builder()
-        .proxy(proxy_from_env()?)
+        .proxy(proxy)
         .user_agent(concat!("hipc/", env!("CARGO_PKG_VERSION")))
         .build())
 }
@@ -1528,7 +1536,7 @@ fn map_proxy_err(err: ureq::Error) -> Error {
         ),
     };
     error.with_hint(
-        "allow `CONNECT` to the API host on port 443 in the proxy, or exempt the host with \
+        "allow `CONNECT` to the host of the tunnel on its port in the proxy, or exempt the host with \
          `NO_PROXY` if this machine can reach it directly",
     )
 }

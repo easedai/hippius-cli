@@ -19,8 +19,8 @@ pub(crate) enum Auth {
     /// terminal), and stores the scoped personal access token once the request is approved in
     /// the console. The code is typed there, never carried in a link. Nothing typed at the
     /// terminal while it waits is read, and it is discarded before the command exits. A sign-in
-    /// that replaces a stored token warns that the old one stays valid until it is revoked in the
-    /// console settings. Pass --web to start the same sign-in where nobody can be asked, such as
+    /// that replaces a stored token warns that it did not revoke the old one, which the console
+    /// settings can. Pass --web to start the same sign-in where nobody can be asked, such as
     /// over a pipe; --no-browser, --scopes, and --label start it too.
     ///
     /// To store a token created in the console at
