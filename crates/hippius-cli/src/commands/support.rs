@@ -272,15 +272,16 @@ impl Secret {
 ///
 /// - `HIPPIUS_TOKEN`, or a token any profile of `config` stores, in any spelling an error
 ///   redacts it in (tenet 9), also with the text's whitespace removed, so a token wrapped
-///   across lines or split by a space is found;
+///   across lines or split by a space is found, and also with its `%XX` and `\uXXXX` escapes
+///   decoded once ([`unescaped`]), as a logged URL or a JSON line writes it;
 /// - an access key whose checksum holds ([`hippius::holds_checked_phrase`]), with anything
 ///   that is not a letter read as a space, so a numbered or comma-separated list of the words
 ///   is found, while everyday prose of listed words is not taken for one.
 ///
 /// Each text is scanned, then all of them joined in the order given, so a secret split from
 /// one text into the next is found. It guards against an accident, such as a pasted config
-/// file or a log, not against text written to hide a secret: an encoded or reordered one is
-/// not found. `hipc api` applies this check to the support routes ([`crate::commands::api`]);
+/// file or a log, not against text written to hide a secret: one encoded another way, or
+/// reordered, is not found. `hipc api` applies this check to the support routes ([`crate::commands::api`]);
 /// a ticket or a reply of `hipc support` is scanned in every order ([`secret_in_any_order`]).
 pub(crate) fn secret_in(
     ctx: &Context<'_>,
@@ -348,7 +349,7 @@ fn secret_finder<'a>(
         variable.as_ref().is_some_and(|token| token.is_in(text))
             || config.holds_a_stored_token(text)
     };
-    Ok(move |text: &str| {
+    let secret_as_written = move |text: &str| {
         // Cleared when dropped, and sized up front so it never grows and leaves a copy
         // behind. Whitespace and the invisible characters that join a word are dropped, so a
         // wrapped token is whole again.
@@ -357,14 +358,67 @@ fn secret_finder<'a>(
             text.chars()
                 .filter(|c| !c.is_whitespace() && !hippius::INVISIBLE_JOINS.contains(c)),
         );
-        if holds_token(text) || holds_token(&joined) {
+        // A line may be wrapped inside an escape, which is whole only once joined.
+        let in_joined =
+            || holds_token(&joined) || unescaped(&joined).is_some_and(|plain| holds_token(&plain));
+        if holds_token(text) || in_joined() {
             Some(Secret::Token)
         } else if hippius::holds_checked_phrase(text) {
             Some(Secret::AccessKey)
         } else {
             None
         }
+    };
+    Ok(move |text: &str| {
+        secret_as_written(text)
+            .or_else(|| unescaped(text).and_then(|plain| secret_as_written(&plain)))
     })
+}
+
+/// `text` with each `%XX` and `\uXXXX` escape of an ASCII character decoded, and the `\n`, `\r`,
+/// and `\t` of a JSON string read as a space, in one pass, or `None` when it holds none. Both a
+/// token and an access key are ASCII, so any other escape is left as written.
+fn unescaped(text: &str) -> Option<Zeroizing<String>> {
+    // An escape is longer than the character it stands for, so this never grows and leaves a
+    // copy behind; cleared when dropped.
+    let mut plain = Zeroizing::new(String::with_capacity(text.len()));
+    let mut decoded = false;
+    let mut rest = text;
+    while let Some(at) = rest.find(['%', '\\']) {
+        let (before, escape) = rest.split_at(at);
+        plain.push_str(before);
+        if let Some((character, length)) = ascii_escape(escape) {
+            plain.push(character);
+            rest = &escape[length..];
+            decoded = true;
+        } else {
+            plain.push_str(&escape[..1]);
+            rest = &escape[1..];
+        }
+    }
+    plain.push_str(rest);
+    decoded.then_some(plain)
+}
+
+/// The ASCII character whose `%XX` or `\uXXXX` escape `text` starts with, or a space for `\n`,
+/// `\r`, or `\t`, and the length of the escape.
+fn ascii_escape(text: &str) -> Option<(char, usize)> {
+    if ["\\n", "\\r", "\\t"]
+        .iter()
+        .any(|space| text.starts_with(space))
+    {
+        return Some((' ', 2));
+    }
+    let (digits, length) = match text.strip_prefix("\\u") {
+        Some(after) => (after.get(..4)?, 6),
+        None => (text.strip_prefix('%')?.get(..2)?, 3),
+    };
+    // `from_str_radix` alone would take a leading `+`.
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let code = u8::from_str_radix(digits, 16).ok()?;
+    code.is_ascii().then_some((char::from(code), length))
 }
 
 /// The characters kept at each end of a long text joined with others, 4096. Arbitrary: far
@@ -458,6 +512,26 @@ mod tests {
             ]
         );
         assert_eq!(orders(5).len(), 120);
+    }
+
+    /// One pass: an escape that a decoded one spells is left, as is an escape cut short, of
+    /// another script, or with a sign in place of a digit.
+    #[test]
+    fn ascii_escapes_are_decoded_once() {
+        for (text, plain) in [
+            ("tok%5Fa%5fb", "tok_a_b"),
+            (r"tok\u005Fa\u005fb", "tok_a_b"),
+            ("%255F", "%5F"),
+            (r"é%41\é%\u0042", r"éA\é%B"),
+            (r"one\ntwo\r\tthree", "one two  three"),
+        ] {
+            assert_eq!(unescaped(text).unwrap().as_str(), plain, "{text}");
+        }
+        for text in [
+            "", "plain", "100%", "%5", "%+5", "%C3%A9", r"\u00e9", r"\u00", r"\x",
+        ] {
+            assert!(unescaped(text).is_none(), "{text}");
+        }
     }
 
     /// A text up to twice the edge is kept whole; a longer one keeps its first and last

@@ -368,6 +368,10 @@ fn a_file_that_holds_a_token_or_an_access_key_is_refused() {
         ),
         ("config.txt", format!("token = \"{stored}\"\n").into_bytes()),
         ("wrapped.txt", b"tok_stored_01234\n56789abcdef\n".to_vec()),
+        (
+            "access.log",
+            b"GET /?t=tok%5Fstored%5F0123456789abcdef\n".to_vec(),
+        ),
         ("meta.png", png_with(TOKEN)),
         (
             "doc.pdf",
