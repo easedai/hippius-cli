@@ -244,10 +244,12 @@ mod tests {
     use hippius::Code;
 
     use super::super::test_support::{
-        AttestedEnv, TlsMock, extract_nonce, hex_of, parse_cli, start_relay_api, with_ctx,
+        AttestedEnv, EXPIRED_VCEK_B64, TlsMock, b64_decode, extract_nonce, hex_of, parse_cli,
+        start_relay_api, with_ctx,
     };
+    use super::super::verify::apps_verify_with;
     use super::*;
-    use crate::cli::{AppTarget, ComposeFile, VmId};
+    use crate::cli::{AppLiveVerify, AppTarget, ComposeFile, VmId};
     use crate::spec::Asks;
 
     fn mk_logs(fx: &AttestedEnv, vm: &str, since: Option<u64>, tail: Option<u32>) -> AppLogs {
@@ -358,6 +360,49 @@ mod tests {
                 assert!(
                     matches!(logs_with(ctx, &args, &cfg).unwrap(), Printed::Raw(b) if b == expected)
                 );
+            }
+        });
+    }
+
+    /// The commands that reach a live VM check the certificates against this machine's clock.
+    #[test]
+    fn a_live_vm_with_an_expired_certificate_is_refused_with_the_date_as_the_reason() {
+        let mut fx = AttestedEnv::new("live-dates");
+        fx.vcek_der = b64_decode(EXPIRED_VCEK_B64);
+        let fx = Arc::new(fx);
+        let fx_tls = Arc::clone(&fx);
+        let tls = TlsMock::start(
+            &fx.ratls_cert_pem,
+            &fx.ratls_key_pem,
+            Arc::new(move |_, _, target, _| {
+                let nonce = extract_nonce(target);
+                Some((200, fx_tls.ratls_evidence(&nonce, "running", true)))
+            }),
+        );
+        let api = start_relay_api(
+            &fx,
+            Arc::new(|| br#"{"vm_id":"vm-1a2b","public_ip":"127.0.0.1"}"#.to_vec()),
+        );
+        let cfg = fx.relay_cfg(&api.url(), tls.port());
+        let live = AppLiveVerify {
+            target: AppTarget {
+                vm_id: VmId::parse("vm-1a2b").unwrap(),
+            },
+            compose_file: Some(fx.compose_path.clone()),
+            compose_sha256: None,
+            trust_api_compose: false,
+            min_guest_release: None,
+        };
+        let cli = parse_cli(&["hipc", "version"]);
+        with_ctx(&cli.global, Mode::Json, Asks::Never, |ctx| {
+            for refused in [
+                logs_with(ctx, &mk_logs(&fx, "vm-1a2b", None, None), &cfg).unwrap_err(),
+                apps_verify_with(ctx, &live, &cfg, None).unwrap_err(),
+            ] {
+                assert_eq!(refused.code(), Code::Validation);
+                let message = refused.message();
+                assert!(message.contains("VCEK certificate"), "{message}");
+                assert!(message.contains("clock"), "{message}");
             }
         });
     }

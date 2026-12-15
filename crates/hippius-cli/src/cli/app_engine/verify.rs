@@ -45,7 +45,7 @@ pub(crate) struct TrustFlags {
     /// Disable the 7-day index-head age check; requires a non-empty rollback cache, --index-min-seq, or --index-tofu
     #[arg(long, conflicts_with = "index_max_age")]
     pub(crate) no_index_max_age: bool,
-    /// Minimum sequence number required on index-head.json: the highest one you know was published, from a source other than the index itself
+    /// Minimum sequence number required on index-head.json: the highest one you know was published, from a source other than the index itself; 1 sets no minimum
     #[arg(long, value_name = "SEQ", value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) index_min_seq: Option<u64>,
     /// Trust the first index-head.json on an empty rollback cache when --no-index-max-age or an --index-max-age over 604800 is set

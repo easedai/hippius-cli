@@ -876,6 +876,7 @@ mod tests {
                 min_guest_release: GuestFloor {
                     given: Some(0),
                     newest: std::collections::BTreeMap::new(),
+                    partial: false,
                 },
             };
             let error = run

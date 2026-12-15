@@ -186,7 +186,16 @@ fn in_cache(what: &'static str, holds: &'static str, named_by: &'static str) -> 
 pub fn check_cache_dir(cache_dir: &Path, named_by: &'static str) -> crate::Result<()> {
     let cache = in_cache("the App Engine cache", "release data", named_by);
     // Only the directory that would hold this name is checked.
-    PrivateFile::existing(&cache_dir.join(HEADS), cache).map(drop)
+    PrivateFile::existing(&cache_dir.join(HEADS), cache)
+        .map(drop)
+        .map_err(|refused| {
+            // The variable moves the config file too, so it is not the way out here.
+            let linked = std::fs::symlink_metadata(cache_dir).is_ok_and(|m| m.is_symlink());
+            if linked && !named_by.starts_with("--") {
+                return refused.with_hint("remove the symlink; `hipc` creates the directory");
+            }
+            refused
+        })
 }
 
 /// The floor file of one scope, under its exclusive lock, and the floor it holds.
@@ -495,7 +504,7 @@ mod tests {
             ),
             (
                 "HIPPIUS_CONFIG",
-                "set `HIPPIUS_CONFIG` to a file in the directory the symlink points to",
+                "remove the symlink; `hipc` creates the directory",
             ),
         ] {
             let refused = check_cache_dir(&link, named_by).unwrap_err();

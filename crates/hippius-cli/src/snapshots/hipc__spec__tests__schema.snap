@@ -6140,7 +6140,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Minimum sequence number required on index-head.json: the highest one you know was published, from a source other than the index itself"
+          "help": "Minimum sequence number required on index-head.json: the highest one you know was published, from a source other than the index itself; 1 sets no minimum"
         },
         {
           "name": "--index-tofu",
@@ -6341,7 +6341,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Minimum sequence number required on index-head.json: the highest one you know was published, from a source other than the index itself"
+          "help": "Minimum sequence number required on index-head.json: the highest one you know was published, from a source other than the index itself; 1 sets no minimum"
         },
         {
           "name": "--index-tofu",

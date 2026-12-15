@@ -271,7 +271,9 @@ pub(super) fn load_indexed_manifests(
     // An age limit over the default bounds a head the caller has never seen too loosely to
     // stand alone, as no limit does.
     let loose_age = max_age_s.is_none_or(|age| age > manifest::DEFAULT_MAX_AGE_S);
-    let first_use = loose_age && prior_seq == 0 && flags.index_min_seq.is_none();
+    // Every head has a sequence number of 1 or more, so a minimum of 1 bounds nothing.
+    let has_min_seq = flags.index_min_seq.is_some_and(|min| min > 1);
+    let first_use = loose_age && prior_seq == 0 && !has_min_seq;
     if first_use && !flags.index_tofu {
         return Err(loose_age_without_floor(flags));
     }
@@ -416,8 +418,10 @@ pub(super) fn resolve_vceks_from(
             out.push(cached);
             return out;
         }
+        // One outside its validity period is kept, so the refusal names the dates.
+        let at = (roots, ChainTime::Recorded);
         if let Ok(der) = fetch_public_url(&cand.url, MAX_VCEK_BYTES, timeout)
-            && vcek_validates(&parsed, cand.product, &der, chain, (roots, time))
+            && vcek_validates(&parsed, cand.product, &der, chain, at)
         {
             if let Some(cache) = cache_dir {
                 write_cached_blob(cache, "vcek", &key, &der);
@@ -435,7 +439,10 @@ mod tests {
 
     use hippius::Code;
 
-    use super::super::test_support::{ApiMock, AttestedEnv, sign_index_docs, tlv};
+    use super::super::test_support::{
+        ApiMock, AttestedEnv, EXPIRED_VCEK_B64, b64_decode, sign_index_docs,
+        sign_index_docs_at_seq, tlv,
+    };
     use super::*;
 
     #[test]
@@ -699,7 +706,16 @@ mod tests {
         timeout: Duration,
     ) {
         let default = manifest::DEFAULT_MAX_AGE_S;
-        let load = |name: &str, age, min_seq, tofu| {
+        let seq5 = sign_index_docs_at_seq(&fx.dir, 0x21, 5, &[fx.manifest_sha.as_str()], &[]);
+        let seq5_index = fx.dir.write("seq5.json", &seq5.0);
+        let seq5_head = fx.dir.write("seq5-head.json", &seq5.1);
+        let seq5_index = (
+            seq5_index.to_str().unwrap(),
+            seq5_head.to_str().unwrap(),
+            std::slice::from_ref(&seq5.2),
+            false,
+        );
+        let load_from = |index, name: &str, age, min_seq, tofu| {
             let flags = TrustFlags {
                 manifest_files: Vec::new(),
                 pin_file: None,
@@ -715,9 +731,14 @@ mod tests {
                 cache_dir: Some(fx.dir.path().join(name)),
                 allow_unknown_kernel: false,
             };
-            let index = (u_idx, u_hd, keys, false);
             load_indexed_manifests(&flags, index, &mut Vec::new(), None, timeout)
         };
+        let load = |name: &str, age, min_seq, tofu| {
+            load_from((u_idx, u_hd, keys, false), name, age, min_seq, tofu)
+        };
+        // A minimum of 1 is met by every head, so it is none.
+        let refused = load("age-one", default + 1, Some(1), false).err().unwrap();
+        assert_eq!(refused.code(), Code::Usage);
         let refused = load("age-none", default + 1, None, false).err().unwrap();
         assert_eq!(refused.code(), Code::Usage);
         let message = refused.message();
@@ -725,9 +746,11 @@ mod tests {
             message.starts_with("`--index-max-age` over 604800 seconds with an empty"),
             "{message}"
         );
+        let known = load_from(seq5_index, "age-min", default + 1, Some(5), false).unwrap();
+        let head = known.index_head().unwrap();
+        assert_eq!((head.min_seq, head.first_use), (Some(5), false));
         for (name, age, min_seq, tofu, first_use) in [
             ("age-default", default, None, false, false),
-            ("age-min", default + 1, Some(1), false, false),
             ("age-tofu", default + 1, None, true, true),
             // The cache now holds the head's seq.
             ("age-tofu", default + 1, None, false, false),
@@ -944,6 +967,22 @@ mod tests {
             .len(),
             0
         );
+        // A fetched certificate outside its validity period is kept, so the verdict names the
+        // dates.
+        let expired = b64_decode(EXPIRED_VCEK_B64);
+        let served = expired.clone();
+        let kds = ApiMock::start(Arc::new(move |_, _| {
+            (200, "application/octet-stream", served.clone())
+        }));
+        let missing = ReportCerts {
+            report: &report,
+            vcek: &None,
+            ask: &ask,
+            ark: &ark,
+        };
+        let live = (&fx.roots, ChainTime::live_now().unwrap());
+        let fetched = resolve_vceks_from(&kds.url(), &missing, live, None, timeout);
+        assert_eq!(fetched, [expired]);
         let dead = ApiMock::start(Arc::new(|_, _| (404, "text/plain", Vec::new())));
         assert_eq!(
             resolve_vceks_from(

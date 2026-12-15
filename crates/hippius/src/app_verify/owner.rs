@@ -685,7 +685,7 @@ pub fn build_secrets_payload(
 fn secrets_payload_json(secrets: &BTreeMap<String, Zeroizing<Vec<u8>>>) -> Zeroizing<Vec<u8>> {
     const OPEN: &[u8] = b"{\"v\":1,\"secrets\":{";
     const CLOSE: &[u8] = b"}}";
-    // Reserved whole: a buffer that grew would free a copy of the secrets that nothing clears.
+    // Reserved whole, so the secrets are only ever in one buffer.
     let entry_len = |(name, bytes): (&String, &Zeroizing<Vec<u8>>)| {
         name.len() + bytes.len().div_ceil(3) * 4 + "\"\":\"\",".len()
     };

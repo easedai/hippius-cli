@@ -279,6 +279,7 @@ mod tests {
         GuestFloor {
             given: Some(given),
             newest: std::collections::BTreeMap::new(),
+            partial: false,
         }
     }
 

@@ -106,6 +106,8 @@ pub(super) struct GuestFloor {
     pub(super) given: Option<u64>,
     /// The newest release the index lists for each image.
     pub(super) newest: BTreeMap<String, u64>,
+    /// With `given`: an indexed manifest could not be read, so `newest` may lack a release.
+    pub(super) partial: bool,
 }
 
 impl GuestFloor {
@@ -118,13 +120,19 @@ impl GuestFloor {
     }
 
     /// The warning for a `--min-guest-release` below the newest release the index lists for
-    /// the attested `image`.
+    /// the attested `image`, or for one that could not be compared with every listed release.
     pub(super) fn behind_warning(&self, image: Option<&str>) -> Option<String> {
         let (given, image) = (self.given?, image?);
-        let newest = self.newest.get(image).filter(|newest| **newest > given)?;
-        Some(format!(
-            "`--min-guest-release {given}` is below `{newest}`, the newest release the signed index lists for `{image}`"
-        ))
+        if let Some(newest) = self.newest.get(image).filter(|newest| **newest > given) {
+            return Some(format!(
+                "`--min-guest-release {given}` is below `{newest}`, the newest release the signed index lists for `{image}`"
+            ));
+        }
+        self.partial.then(|| {
+            format!(
+                "`--min-guest-release {given}` was not compared with every release the signed index lists for `{image}`, since a listed manifest could not be read"
+            )
+        })
     }
 }
 
@@ -189,7 +197,8 @@ impl RelayWarm {
     /// manifest in the verified release index, failing closed if any active manifest is
     /// missing or invalid: a manifest this build cannot parse needs a newer `hipc` first.
     /// With `override_min` the newest releases decide only [`GuestFloor::behind_warning`], so
-    /// a manifest that cannot be read is left out.
+    /// the first manifest that cannot be read ends the reads, the newest first, and the
+    /// warning says so.
     pub(super) fn resolve_min_guest_release(
         &mut self,
         ctx: &Context<'_>,
@@ -198,19 +207,24 @@ impl RelayWarm {
     ) -> Result<GuestFloor> {
         let shas: Vec<String> = self.index.manifests.clone();
         let mut newest = BTreeMap::new();
-        for sha in &shas {
+        let mut partial = false;
+        for sha in shas.iter().rev() {
             match self.indexed_release(ctx, client, sha) {
                 Ok((image, listed)) => {
                     let release = newest.entry(image).or_insert(0);
                     *release = listed.max(*release);
                 }
-                Err(_) if override_min.is_some() => {}
+                Err(_) if override_min.is_some() => {
+                    partial = true;
+                    break;
+                }
                 Err(e) => return Err(e),
             }
         }
         Ok(GuestFloor {
             given: override_min,
             newest,
+            partial,
         })
     }
 
@@ -419,8 +433,10 @@ impl RelayWarm {
             }
             if let Ok(resp) = ctx.send(client, &req) {
                 let der = resp.into_bytes();
+                // One outside its validity period is kept, so the refusal names the dates.
+                let at = (&cfg.roots, ChainTime::Recorded);
                 if der.len() <= MAX_VCEK_BYTES
-                    && vcek_validates(&parsed, cand.product, &der, chain, (&cfg.roots, time))
+                    && vcek_validates(&parsed, cand.product, &der, chain, at)
                 {
                     self.vceks.insert(cand.url, der.clone());
                     return vec![der];
@@ -902,11 +918,17 @@ mod tests {
                 phase.store(p, Ordering::Relaxed);
                 let mut w_err = RelayWarm::fetch_index(ctx, &client, cfg).unwrap();
                 assert!(w_err.resolve_min_guest_release(ctx, &client, None).is_err());
-                // With a minimum given, a manifest that cannot be read decides nothing.
+                // With a minimum given, a manifest that cannot be read only gets a warning.
                 let given = w_err
                     .resolve_min_guest_release(ctx, &client, Some(2))
                     .unwrap();
                 assert_eq!((given.given, given.newest.len()), (Some(2), 0));
+                assert_eq!(
+                    given.behind_warning(Some("an-image")).as_deref(),
+                    Some(
+                        "`--min-guest-release 2` was not compared with every release the signed index lists for `an-image`, since a listed manifest could not be read"
+                    )
+                );
             }
         });
     }

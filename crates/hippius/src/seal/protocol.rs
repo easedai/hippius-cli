@@ -1719,14 +1719,10 @@ impl<'a> LocalGuardianEngine<'a> {
             {
                 return vec![cached];
             }
+            // One outside its validity period is kept, so the refusal names the dates.
+            let at = (&self.cfg.roots, ChainTime::Recorded);
             if let Ok(der) = fetch_public_url(&cand.url, MAX_VCEK_BYTES, self.cfg.fetch_timeout)
-                && vcek_validates(
-                    report,
-                    cand.product,
-                    &der,
-                    chain_pair,
-                    (&self.cfg.roots, time),
-                )
+                && vcek_validates(report, cand.product, &der, chain_pair, at)
             {
                 if let Some(cache) = self.cfg.cache_dir.as_deref() {
                     write_cached_blob(cache, "vcek", &cache_name, &der);

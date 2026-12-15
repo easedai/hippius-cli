@@ -39,10 +39,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versio
   - A run against a live VM needs each certificate of the AMD chain (ARK, ASK, and VCEK) in its validity period at this machine's clock, give or take one day, and an ASK that is a CA. `hipc sandbox` and the `hipc compute seal` guardian hold the chains they verify to the same rule. Recorded evidence (`--evidence-file`, `verify-quote`, and `hipc sandbox verify-receipt`) is checked at no particular time, so it still verifies after a certificate has expired.
   - The cache directory (`--cache-dir`, or `app-engine` beside the config file) is held to the config directory's checks: a directory of the current user, not a symlink, that no one else can write. A `--cache-dir` that is not one is refused with `usage` and the `chmod 700` to run, in every mode. Each cached file is written through a new temporary file and a rename, and one in a directory that fails the checks is downloaded again.
 - `hipc compute app-engine verify` and `verify-quote`:
-  - `--index-max-age` takes at most 7776000 seconds (90 days), and a value over the default of 604800 with an empty rollback cache needs `--index-min-seq` or `--index-tofu`, as `--no-index-max-age` does.
+  - `--index-max-age` takes at most 7776000 seconds (90 days), and a value over the default of 604800 with an empty rollback cache needs `--index-min-seq` or `--index-tofu`, as `--no-index-max-age` does; an `--index-min-seq` of 1 sets no minimum.
   - A head floor that `hipc` 0.18 recorded for the same index, in the same `--cache-dir`, only ever raises the floor of the release key, and one that does not parse is `usage`. The help says that a floor is kept per release key.
 - `hipc compute app-engine apps verify`, `apps logs`, and `apps push-secrets`:
-  - A `--min-guest-release` below the newest release the signed index lists for the attested image prints a warning, in `warnings` in JSON mode. These commands now read every indexed manifest with the flag too, and their dry run lists that read.
+  - A `--min-guest-release` below the newest release the signed index lists for the attested image prints a warning, in `warnings` in JSON mode, and so does one that could not be compared with every listed release. These commands now read every indexed manifest with the flag too, and their dry run lists that read.
   - The hint for a guest release below the minimum names the upgrade command, and no release number to pass.
   - An app document whose `public_ip` is not an IP address is `internal`.
 
@@ -52,7 +52,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versio
 - A `hipc sandbox` command that reads a sandbox before it acts (`exec`, `cp`, `ls`, `rm`, `jobs`, `forward`, `convert-to-vm`, and the wait of `start`) exits 1 `internal` when the API answers with the document of another sandbox or with no `sandbox_id`, as the wait of `hipc sandbox create` already did.
 - A file read from a sandbox whose answer has no length and whose connection ends without a TLS close exits 1 `unavailable` instead of passing for the whole file. An answer that shows its own end (a JSON document, the `done` event of a command) is accepted as before.
 - The hint of the promo-trial launch limit (`429`, `trial_daily_account_limit`) of `hipc sandbox create` says that a launch frees up 24 hours after the oldest of the last 3, whose `created_at` `hipc sandbox list` shows; it said after midnight UTC, but the limit is 3 launches in any 24 hours ([#208](https://github.com/thenervelab/hippius-cli/issues/208)).
-- `facts.compose.source` of `hipc compute app-engine apps verify` is `api` when the compose came from the control-plane API, as documented; it was `local`.
+- `facts.compose.source` of `hipc compute app-engine apps verify` is `api` when the compose came from the control-plane API, as documented.
 
 ## [0.28.0] - 2026-12-15
 
