@@ -1,8 +1,11 @@
 //! End-to-end tests for `hipc auth login --web` (device-code browser sign-in) and
 //! `hipc auth logout [--local-only]` (server-side self-revocation).
 
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use hippius::routes::{account, auth};
 use serde_json::{Value, json};
@@ -99,9 +102,17 @@ fn web_login_polls_unauthenticated_stores_metadata_and_manual_login_clears_it() 
     assert_eq!(run.code(), Some(0), "{}", run.stderr());
     assert!(run.stderr().contains(
         "note: open `https://console.hippius.com/auth/device` in a browser and enter the code \
-             `WDJB-MJHT`\n"
+             `WDJB-MJHT`; the console lists the new token as `devbox`\n"
     ));
     assert!(run.stderr().contains("warning: `HIPPIUS_TOKEN` is set"));
+    assert!(
+        run.stderr().contains(
+            "warning: the token this sign-in replaced stays valid on the server until it is \
+             revoked or rotated at `https://console.hippius.com/dashboard/settings`\n"
+        ),
+        "{}",
+        run.stderr()
+    );
     for leaked in [PAT_TOKEN, DEV_CODE] {
         assert!(!run.stdout().contains(leaked) && !run.stderr().contains(leaked));
     }
@@ -173,15 +184,18 @@ fn web_login_prints_verification_notice_even_in_json_and_quiet_modes() {
         "login",
         "--web",
         "--no-browser",
+        "--label",
+        "ci-box",
         "--yes",
     ]);
     let doc = run.ok_with_notes();
     assert_eq!(doc["token_stored"], true);
+    assert_eq!(doc.get("warnings"), None);
     assert_eq!(doc["token_id"], "tok_a1b2c3d4e5f60718293a");
     assert_eq!(
         run.stderr(),
         "note: open `https://console.hippius.com/auth/device` in a browser and enter the code \
-         `WDJB-MJHT`\n"
+         `WDJB-MJHT`; the console lists the new token as `ci-box`\n"
     );
 }
 
@@ -323,6 +337,7 @@ fn web_login_handles_denied_expired_and_invalid_grant_responses() {
     let err = Hipc::tokenless(&home, &deadline_srv)
         .run(&["auth", "login", "--web", "--no-browser", "--yes"])
         .fails_with_notes(1, "timeout");
+    assert_eq!(err["side_effects"], "partial");
     assert_eq!(
         err["message"],
         "the device code expired before sign-in completed"
@@ -410,8 +425,8 @@ fn web_login_recovers_from_transient_503_and_scrubs_upstream_leaks() {
 #[test]
 fn web_login_rejects_malformed_poll_bodies_without_leaking_device_code() {
     let home = Home::new();
-    // A `200` that cannot be read may have issued a token nobody holds, so it is `partial`
-    // and names the console; an answer that is not an approval changed nothing.
+    // A `200` that cannot be read, or a 5xx, may have issued a token nobody holds, so it is
+    // `partial` and names the console; an answer that is not an approval changed nothing.
     for (reply, expected_code, side_effects) in [
         (
             Reply::bytes(200, "text/plain", b"not json"),
@@ -433,7 +448,11 @@ fn web_login_rejects_malformed_poll_bodies_without_leaking_device_code() {
             "validation",
             "none",
         ),
-        (Reply::json(500, r#"{"detail":"boom"}"#), "internal", "none"),
+        (
+            Reply::json(500, r#"{"detail":"boom"}"#),
+            "internal",
+            "partial",
+        ),
     ] {
         let srv = Server::start(vec![
             route_of(
@@ -569,9 +588,42 @@ fn web_login_revokes_wrong_prefix_bearer_and_notes_failed_cleanup() {
             .contains("could not revoke the issued token on the server")
     );
     assert_eq!(
+        err_non_pat["hint"],
+        "revoke the token this sign-in created at \
+         `https://console.hippius.com/dashboard/settings`, then sign in again"
+    );
+    assert_eq!(
         non_pat_srv.requests()[2].header("authorization"),
         Some("Token not_a_pat_token_12345")
     );
+}
+
+/// On macOS `hipc` runs `/usr/bin/open`, not the first `open` on `PATH`, so a debug build is
+/// told to run the stand-in in `bin`; elsewhere it finds the stand-in on `PATH`.
+fn opener_override(bin: &std::path::Path) -> Option<(&'static str, std::path::PathBuf)> {
+    cfg!(target_os = "macos").then(|| ("HIPC_TEST_BROWSER_OPENER", bin.join("open")))
+}
+
+/// Stand-ins for `xdg-open` and `open` in `bin`: each logs its arguments to `opened_log` and
+/// its environment to `env_log`, and fails while `fail_flag` exists.
+fn write_openers(
+    bin: &std::path::Path,
+    opened_log: &std::path::Path,
+    env_log: &std::path::Path,
+    fail_flag: &std::path::Path,
+) {
+    for tool in ["xdg-open", "open"] {
+        let path = bin.join(tool);
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nenv > '{}'\n[ ! -e '{}' ]\n",
+            opened_log.display(),
+            env_log.display(),
+            fail_flag.display()
+        );
+        std::fs::write(&path, script).expect("write the stand-in opener");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .expect("make the stand-in opener executable");
+    }
 }
 
 #[test]
@@ -580,17 +632,9 @@ fn web_login_in_a_pty_spawns_or_skips_browser_opener() {
     let bin = home.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let opened_log = home.path().join("opened.log");
+    let env_log = home.path().join("env.log");
     let fail_flag = home.path().join("fail-opener");
-    for tool in ["xdg-open", "open"] {
-        let path = bin.join(tool);
-        let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n[ ! -e '{}' ]\n",
-            opened_log.display(),
-            fail_flag.display()
-        );
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    write_openers(&bin, &opened_log, &env_log, &fail_flag);
     let path_env = format!(
         "{}:{}",
         bin.display(),
@@ -620,6 +664,8 @@ fn web_login_in_a_pty_spawns_or_skips_browser_opener() {
         cmd.env("HIPPIUS_API_URL", url)
             .env("PATH", &path_env)
             .env("DISPLAY", ":99")
+            .env("HIPPIUS_TOKEN_ORIGIN", url)
+            .envs(opener_override(&bin))
             .envs(extra_env.iter().copied())
             .args(["--output", "text", "auth", "login", "--web", "--yes"])
             .stdin(side())
@@ -643,6 +689,15 @@ fn web_login_in_a_pty_spawns_or_skips_browser_opener() {
         "https://console.hippius.com/auth/device\n"
     );
     assert!(!shown.contains("could not open a browser automatically"));
+    // The opener, and so the browser, gets the environment without `hipc`'s own variables.
+    let opener_env = std::fs::read_to_string(&env_log).unwrap();
+    assert!(opener_env.contains("DISPLAY=:99\n"), "{opener_env}");
+    assert!(
+        !opener_env
+            .lines()
+            .any(|line| line.starts_with("HIPPIUS_") || line.starts_with("HIPC_")),
+        "{opener_env}"
+    );
 
     std::fs::write(&fail_flag, "1").unwrap();
     let srv2 = make_server();
@@ -725,8 +780,16 @@ fn a_bare_login_at_a_terminal_signs_in_through_the_browser() {
     assert!(
         shown.contains(
             "open `https://console.hippius.com/auth/device` in a browser and enter the code \
-             `WDJB-MJHT`"
+             `WDJB-MJHT`; the console lists the new token as `"
         ),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "`; nothing typed here is read: to store a token you already hold, stop this command \
+             and run `hipc --api-url {} auth login --paste`",
+            server.url()
+        )),
         "{shown}"
     );
     assert!(!shown.contains("paste the token"), "{shown}");
@@ -736,6 +799,187 @@ fn a_bare_login_at_a_terminal_signs_in_through_the_browser() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].header("authorization"), None);
     assert_eq!(requests[1].json(), json!({"device_code": DEV_CODE}));
+}
+
+/// What is typed while the browser sign-in waits is discarded before it exits, so the shell
+/// does not read it as a command: the next line read from the terminal is the one typed after.
+#[test]
+fn what_is_typed_while_the_sign_in_waits_is_discarded() {
+    let approved = Arc::new(AtomicBool::new(false));
+    let ready = Arc::clone(&approved);
+    let server = Server::start(vec![
+        route_of(
+            &auth::DEVICE_START,
+            [],
+            Reply::json(
+                200,
+                &start_json("https://console.hippius.com/auth/device", 600, 5),
+            ),
+        ),
+        route_of(
+            &auth::DEVICE_POLL,
+            [],
+            Reply::from_fn(move |_| {
+                if ready.load(Ordering::SeqCst) {
+                    Reply::json(200, &approved_json("desktop", &["compute"]))
+                } else {
+                    Reply::json(400, r#"{"error":"authorization_pending"}"#)
+                }
+            }),
+        ),
+    ]);
+    let home = Home::new();
+    let (master, terminal) = pty();
+    let side = || Stdio::from(terminal.try_clone().unwrap());
+    let mut cmd = common::command(&home);
+    cmd.env("HIPPIUS_API_URL", server.url())
+        .args(["--output", "text", "auth", "login", "--no-browser", "--yes"])
+        .stdin(side())
+        .stdout(side())
+        .stderr(side());
+    let child = cmd.spawn().unwrap();
+    drop(cmd);
+    let mut keyboard = std::fs::File::from(master);
+    let screen = Screen::read(&keyboard);
+    screen.wait_until("the code", |shown| shown.contains("WDJB-MJHT"), || false);
+    keyboard.write_all(b"typed-while-waiting\r").unwrap();
+    // The terminal shows a line once it holds it.
+    screen.wait_until(
+        "the typed line",
+        |shown| shown.contains("typed-while-waiting"),
+        || false,
+    );
+    approved.store(true, Ordering::SeqCst);
+    let status = common::finish(child, None, &["auth", "login"]).status;
+    keyboard.write_all(b"typed-after\r").unwrap();
+    let mut line = String::new();
+    BufReader::new(&terminal).read_line(&mut line).unwrap();
+    let shown = screen.close();
+    assert_eq!(status.code(), Some(0), "{shown}");
+    assert_eq!(line, "typed-after\n");
+}
+
+/// Once a poll may have been sent and its answer did not come, a token may have been issued
+/// that nobody holds, so a later failure of any kind is `partial`, is not retryable, and names
+/// the console. A poll that went through in the end is a sign-in as any other.
+#[test]
+fn a_failure_after_a_lost_poll_answer_names_the_token_it_may_have_created() {
+    let cut_short = Reply::raw(
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 400\r\n\r\n{",
+    );
+    let used = || Reply::json(400, r#"{"error":"invalid_grant"}"#);
+    let gateway = |status| Reply::json(status, "{}");
+    for (replies, code) in [
+        (vec![gateway(502), used()], "auth"),
+        (vec![gateway(504), used()], "auth"),
+        (vec![cut_short, used()], "auth"),
+        (vec![Reply::never(), used()], "auth"),
+        (
+            vec![
+                gateway(502),
+                Reply::json(400, r#"{"error":"expired_token"}"#),
+            ],
+            "timeout",
+        ),
+        (
+            vec![gateway(502), Reply::json(400, r#"{"error":"other"}"#)],
+            "validation",
+        ),
+        (vec![gateway(503)], "unavailable"),
+    ] {
+        let home = Home::new();
+        let server = Server::start(vec![
+            route_of(
+                &auth::DEVICE_START,
+                [],
+                Reply::json(
+                    200,
+                    &start_json("https://console.hippius.com/auth/device", 600, 5),
+                ),
+            ),
+            route_each_of(&auth::DEVICE_POLL, [], replies),
+        ]);
+        let error = Hipc::tokenless(&home, &server)
+            .run(&[
+                "--request-timeout",
+                "1",
+                "auth",
+                "login",
+                "--web",
+                "--no-browser",
+                "--yes",
+            ])
+            .fails_with_notes(1, code);
+        assert_eq!(error["side_effects"], "partial", "{error}");
+        assert_eq!(error["retryable"], false, "{error}");
+        assert_eq!(
+            error["hint"],
+            "remove the token this sign-in may have created in the console at \
+             `https://console.hippius.com/dashboard/settings`, then sign in again"
+        );
+        assert!(!home.config().exists());
+    }
+}
+
+/// A sign-in that replaces a token an earlier one stored names it by its `token_id`, in the
+/// `warnings` of the JSON document too: it is stored nowhere now, and still valid.
+#[test]
+fn a_sign_in_names_the_token_it_replaced() {
+    let server = Server::start(vec![
+        route_of(
+            &auth::DEVICE_START,
+            [],
+            Reply::json(
+                200,
+                &start_json("https://console.hippius.com/auth/device", 600, 5),
+            ),
+        ),
+        route_of(
+            &auth::DEVICE_POLL,
+            [],
+            Reply::json(200, &approved_json("desktop", &["compute"])),
+        ),
+    ]);
+    let home = Home::new();
+    home.write_config(&format!(
+        "[profiles.default]\ntoken = \"old-stored-token-0000\"\ntoken_origin = \"{}\"\n\
+         token_id = \"tok_00112233445566778899\"\n",
+        server.url()
+    ));
+    let doc = Hipc::tokenless(&home, &server)
+        .run(&["auth", "login", "--web", "--no-browser", "--yes"])
+        .ok_with_notes();
+    assert_eq!(
+        doc["warnings"],
+        json!([
+            "the token `tok_00112233445566778899` this sign-in replaced stays valid on the \
+             server until it is revoked or rotated at \
+             `https://console.hippius.com/dashboard/settings`"
+        ])
+    );
+    assert_eq!(server.requests().len(), 2);
+}
+
+/// An address for the approval on a host that is neither the console, the API's own, nor this
+/// machine is not shown, and nothing is polled.
+#[test]
+fn an_approval_address_on_another_host_is_refused() {
+    let server = Server::start(vec![route_of(
+        &auth::DEVICE_START,
+        [],
+        Reply::json(200, &start_json("https://example.com/auth/device", 600, 5)),
+    )]);
+    let home = Home::new();
+    let error = Hipc::tokenless(&home, &server)
+        .run(&["auth", "login", "--web", "--no-browser", "--yes"])
+        .fails(1, "internal");
+    assert_eq!(
+        error["message"],
+        "cannot start the browser sign-in: the API answered with a `verification_uri` on an \
+         unexpected host"
+    );
+    assert!(error["hint"].as_str().unwrap().contains("--token-file"));
+    assert_eq!(server.requests().len(), 1);
 }
 
 /// A flag only the browser sign-in takes starts it without `--web`, also where nobody can be
@@ -856,18 +1100,16 @@ fn issue_151_a_browser_opener_that_blocks_does_not_stop_the_polls() {
     std::fs::create_dir(&bin).unwrap();
     let release = home.path().join("release");
     let ended = home.path().join("ended");
-    for tool in ["xdg-open", "open"] {
-        let path = bin.join(tool);
-        // Waits until the test releases it, at most 60 seconds: longer than the code lives.
-        let script = format!(
-            "#!/bin/sh\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); \
-             done\necho ended >> '{}'\n",
-            release.display(),
-            ended.display()
-        );
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    let path = bin.join("open");
+    // Waits until the test releases it, at most 60 seconds: longer than the code lives.
+    let script = format!(
+        "#!/bin/sh\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); \
+         done\necho ended >> '{}'\n",
+        release.display(),
+        ended.display()
+    );
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let server = Server::start(vec![
         route_of(
             &auth::DEVICE_START,
@@ -887,14 +1129,7 @@ fn issue_151_a_browser_opener_that_blocks_does_not_stop_the_polls() {
     let side = || Stdio::from(terminal.try_clone().unwrap());
     let mut cmd = common::command(&home);
     cmd.env("HIPPIUS_API_URL", server.url())
-        .env(
-            "PATH",
-            format!(
-                "{}:{}",
-                bin.display(),
-                std::env::var("PATH").unwrap_or_default()
-            ),
-        )
+        .env("HIPC_TEST_BROWSER_OPENER", bin.join("open"))
         .env("DISPLAY", ":99")
         .args(["--output", "text", "auth", "login", "--web", "--yes"])
         .stdin(side())
@@ -1064,6 +1299,13 @@ fn web_login_revokes_pat_on_scope_escalation_and_blocks_encoded_argv_secrets() {
         ])
         .fails_with_notes(1, "internal");
     assert_eq!(err["side_effects"], "partial");
+    assert_eq!(
+        err["hint"],
+        format!(
+            "revoke `{TOKEN_ID}` at `https://console.hippius.com/dashboard/settings`, then sign \
+             in again"
+        )
+    );
     assert!(!home.config().exists());
     assert_eq!(bad_scope_srv.requests().len(), 3);
 

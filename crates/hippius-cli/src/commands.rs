@@ -432,6 +432,16 @@ impl Input<'_> {
         }
     }
 
+    /// The permission bits of the file, when the group or others may read it, for a warning
+    /// beside a secret that was read. `None` for stdin.
+    pub(crate) fn mode_open_to_others(&self) -> Option<u32> {
+        if self.path == Path::new("-") {
+            return None;
+        }
+        let mode = std::fs::metadata(self.path).ok()?.mode() & 0o7777;
+        (mode & 0o044 != 0).then_some(mode)
+    }
+
     /// [`Input::read_secret`] as bytes, at most `limit`, for a document that holds a secret.
     pub(crate) fn read_cleared(&self, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
         self.unquoted_if_missing()?;
