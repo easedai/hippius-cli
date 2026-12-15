@@ -888,6 +888,11 @@ mod tests {
         assert!(build_proxy_command(non_utf8, &ctx, &vm_id).is_err());
         assert!(format_known_hosts_option(non_utf8).is_err());
         assert!(single_quote_proxy_word("bad\nline", "flag").is_err());
+        let newline_exe = build_proxy_command(Path::new("/tmp/bad\nline"), &ctx, &vm_id);
+        assert_eq!(
+            newline_exe.unwrap_err().to_string(),
+            "`hippius` executable path cannot hold NUL or newline characters in OpenSSH `ProxyCommand`"
+        );
 
         assert_eq!(resolve_exe_fallback(None), Path::new("hippius"));
         assert_eq!(
