@@ -14,7 +14,7 @@ brew trust thenervelab/tap && brew install thenervelab/tap/hipc
 curl -q --proto '=https' --tlsv1.2 -fsSL https://github.com/thenervelab/hippius-cli/releases/latest/download/install.sh | sh
 ```
 
-Passing `env` needs a `hipc` newer than 0.28.0: the values go to it in a private `--env-file` that is removed when it ends, never on its command line.
+Passing `env` needs a `hipc` newer than 0.28.0: the values go to it in a private `--env-file` in the temporary directory, removed when it ends, never on its command line. A process that is killed outright can leave that file, readable by your user only.
 
 > **Warning:** Do **not** run `pip install hipc` — `hipc` on PyPI is an unrelated third-party package, not Hippius.
 

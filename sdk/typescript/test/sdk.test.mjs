@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -478,6 +478,37 @@ test("@hippius/sandbox loads cleanly via node_modules package resolution (symlin
       encoding: "utf8",
     });
     assert.equal(outReal, "PKG_OK");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("a signal that ends the process removes the environment file", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hipc-ts-signal-"));
+  try {
+    const bin = path.join(tmpDir, "hipc");
+    fs.writeFileSync(bin, "#!/bin/sh\nexec sleep 5\n", { mode: 0o755 });
+    const temp = path.join(tmpDir, "tmp");
+    fs.mkdirSync(temp);
+    const script = [
+      `import { Sandbox } from ${JSON.stringify(path.join(SDK_ROOT, "src", "index.js"))};`,
+      `const sbx = new Sandbox({ sandbox_id: "sbx_1" }, { hipcBin: ${JSON.stringify(bin)} });`,
+      'await sbx.exec(["true"], { env: { NAME: "value" } });',
+    ].join("\n");
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+      env: { ...process.env, TMPDIR: temp },
+      stdio: "ignore",
+    });
+    const ended = new Promise((resolve) => child.on("exit", (_, signal) => resolve(signal)));
+    const written = () =>
+      fs.readdirSync(temp).some((dir) => fs.existsSync(path.join(temp, dir, "env.json")));
+    for (let i = 0; i < 200 && !written(); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.ok(written());
+    child.kill("SIGTERM");
+    assert.equal(await ended, "SIGTERM");
+    assert.deepEqual(fs.readdirSync(temp), []);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

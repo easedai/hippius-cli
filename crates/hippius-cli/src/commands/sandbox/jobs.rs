@@ -120,13 +120,16 @@ LC_ALL=C
 export LC_ALL
 [ -e "$root" ] || [ -L "$root" ] || exit 0
 check_root
+# A record's text without the characters that separate the fields and rows below.
+field() { tr -d '\t\n\r' 2>/dev/null <"$dir/$1" || true; }
 for dir in "$root"/job_*; do
   [ -d "$dir" ] || continue
   jid="${dir##*/}"
   case "${jid#job_}" in '' | *[!A-Za-z0-9_-]*) continue ;; esac
   [ "${#jid}" -le 64 ] || continue
-  pid=$(cat "$dir/pid" 2>/dev/null || printf '0')
-  ec=$(cat "$dir/exit_code" 2>/dev/null || true)
+  pid=$(field pid)
+  pid=${pid:-0}
+  ec=$(field exit_code)
   alive=0
   if [ -z "$ec" ] && [ "$pid" -gt 0 ] 2>/dev/null && group_alive; then
     alive=1
@@ -138,7 +141,7 @@ for dir in "$root"/job_*; do
   fi
   killed=0
   [ -f "$dir/killed" ] && killed=1
-  started=$(cat "$dir/started_at" 2>/dev/null || true)
+  started=$(field started_at)
   out_b=$(wc -c <"$dir/stdout.log" 2>/dev/null | tr -d ' ' || printf '0')
   err_b=$(wc -c <"$dir/stderr.log" 2>/dev/null | tr -d ' ' || printf '0')
   meta=$(tr -d '\n\r' <"$dir/meta.json" 2>/dev/null || printf '{}')
@@ -973,6 +976,9 @@ mod tests {
                 done.exists()
             }));
 
+            // Each job is one row, whatever its record holds.
+            let started = "now\tthen\njob d\t7\t0\t\t0\t\t0\t0\t{}\n";
+            std::fs::write(root.join("job_c/started_at"), started).unwrap();
             let (code, listed) = run_script(shell, (JOBS_LIST_SH, &root), &[], None);
             assert_eq!(code, Some(0));
             let statuses: Vec<(String, String)> = listed

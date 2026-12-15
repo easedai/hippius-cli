@@ -81,8 +81,7 @@ const MAX_LINKS: usize = 40;
 /// [`open_regular`] to judge. A relative path is resolved from the working directory, whatever
 /// links led there.
 ///
-/// A component that cannot be looked up is kept, so the open that follows reports why. The
-/// answer is as of the lookup: a directory replaced by a link before the open is followed.
+/// A component that cannot be looked up is kept, so the open that follows reports why.
 ///
 /// # Errors
 ///
