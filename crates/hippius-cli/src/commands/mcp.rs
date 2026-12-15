@@ -483,9 +483,9 @@ mod tests {
             assert_eq!(result.unwrap()["isError"], false);
         }
 
-        let [(create, _, _, create_env), (exec, _, _, exec_env)] = read.as_slice() else {
-            panic!("two children ran");
-        };
+        assert_eq!(read.len(), 2, "two children ran");
+        let (create, _, _, create_env) = &read[0];
+        let (exec, _, _, exec_env) = &read[1];
         assert!(
             !create.contains("--env=") && !create.contains("--env "),
             "{create}"

@@ -1408,6 +1408,23 @@ mod tests {
         assert_eq!((served, relayed), (3, 3));
     }
 
+    /// A request whose deadline has passed before the first read fails as timed out, without
+    /// reading.
+    #[test]
+    fn a_request_past_its_deadline_is_not_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let late = read_inbound_request_with_limit(
+            &mut server,
+            MAX_FORWARD_REQUEST_BYTES,
+            (Duration::from_secs(1), Duration::ZERO),
+        )
+        .unwrap_err();
+        assert_eq!(late.kind(), io::ErrorKind::TimedOut);
+    }
+
     /// A connection that keeps sending, or keeps its answer waiting, ends at its deadline however
     /// short its pauses are.
     #[test]
