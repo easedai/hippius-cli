@@ -23,7 +23,7 @@ use crate::output;
 
 const JOB_LOG_MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 const JOB_NOT_FOUND_EXIT: i64 = 44;
-/// The exit code of every script when [`jobs_root_sh`] refuses the jobs directory.
+/// The exit code of every script when `jobs_root_sh` refuses the jobs directory.
 const JOBS_ROOT_REFUSED_EXIT: i64 = 45;
 
 /// The POSIX `sh` function `check_root`, shared by every script: exits `45` unless the jobs
