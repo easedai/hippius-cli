@@ -164,7 +164,7 @@ test("release pin is complete, and server.json and package.json agree with it", 
   const pypi = server.packages.find((p) => p.registryType === "pypi");
   const npm = server.packages.find((p) => p.registryType === "npm");
   const command = pypi.runtimeArguments.at(-2).value;
-  // 0.29.0 is released with the `hippius` binary, so the launcher must keep a pin.
+  // 0.29.0 was the first release with the `hippius` binary, so the launcher must keep a pin.
   assert.notEqual(PINNED_CLI_VERSION, null);
   const targets = [
     ["darwin", "arm64"],

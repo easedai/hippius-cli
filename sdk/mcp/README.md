@@ -13,7 +13,7 @@ Official [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server
 
 The server itself is the `hippius` CLI, run as `hippius mcp` over stdio. This repository holds `@hippius/mcp`, a zero-dependency Node.js (`>= 20`) launcher that finds an installed `hippius`, or downloads a pinned and verified release of it, and starts `hippius mcp`.
 
-The CLI command was renamed from `hipc` to `hippius` in 0.29.0. This launcher needs `hippius` 0.29.0 or later, and without one on `PATH` it downloads the pinned `v0.29.0` release. The Homebrew tap still installs `hipc` 0.28.0: until a `hippius` formula ships, install the CLI with `pip` or `uvx`.
+The CLI command was renamed from `hipc` to `hippius` in 0.29.0. This launcher needs `hippius` 0.29.0 or later, and without one on `PATH` it downloads the pinned `v0.30.0` release. The Homebrew tap still installs `hipc` 0.28.0: until a `hippius` formula ships, install the CLI with `pip` or `uvx`.
 
 ## MCP or CLI?
 
@@ -36,7 +36,7 @@ claude mcp add hippius -- hippius mcp
 claude mcp add hippius -- npx -y github:thenervelab/hippius-mcp#v0.30.0
 ```
 
-The `v0.30.0` tag of [thenervelab/hippius-mcp](https://github.com/thenervelab/hippius-mcp) runs `hippius` and pins the `v0.30.0` CLI release. The older `v0.28.0` tag runs `hipc` 0.28.0.
+This copy pins `v0.30.0`; the `v0.30.0` tag of [thenervelab/hippius-mcp](https://github.com/thenervelab/hippius-mcp) runs `hippius` and pins the same release. The older `v0.28.0` tag runs `hipc` 0.28.0.
 
 `@hippius/mcp` is not on npm: install it from GitHub, as above.
 
@@ -108,7 +108,7 @@ Keep a file that holds a real token out of git, and never paste a token or key i
 
 ## Tools
 
-`tools/list` on 0.29.0 returns these 17 tools, or 16 with `--read-only`, which leaves out `hippius_sandbox_exec`:
+`tools/list` on 0.29.0 and 0.30.0 returns these 17 tools, or 16 with `--read-only`, which leaves out `hippius_sandbox_exec`:
 
 | Area | Tools |
 |---|---|
@@ -145,7 +145,6 @@ The pinned release is checked against a SHA-256 digest compiled into the launche
 
 ## Troubleshooting
 
-- **`no release to download`:** the launcher found no `hippius` and has no release pinned. Use `uvx --from hippius hippius mcp`.
 - **`no API token is configured`:** sign in as shown under [Authentication](#authentication), then restart the MCP client.
 - **A call is refused for a missing scope:** run `auth login` again with that scope in `--scopes`. `sandbox` and `account` are the ones most often missing.
 - **`hipc` is installed but the launcher does not find it:** this launcher looks only for `hippius`.
