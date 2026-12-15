@@ -13,18 +13,7 @@ Official [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server
 
 The server itself is the `hippius` CLI, run as `hippius mcp` over stdio. This repository holds `@hippius/mcp`, a zero-dependency Node.js (`>= 20`) launcher that finds an installed `hippius`, or downloads a pinned and verified release of it, and starts `hippius mcp`.
 
-## Release status: `hipc` is becoming `hippius`
-
-The CLI command is being renamed from `hipc` to `hippius`. No release ships the `hippius` command yet, and 0.28.0 on PyPI and Homebrew still installs `hipc`.
-
-| Snippet | Works today | Needs the first release with `hippius` |
-|---|---|---|
-| `uvx --from hippius hipc mcp` | yes | becomes `uvx --from hippius hippius mcp` |
-| `npx -y github:thenervelab/hippius-mcp#v0.28.0` | yes, that tag runs `hipc` 0.28.0 | a new tag will run `hippius` |
-| `hippius mcp`, `hippius auth login`, `brew install thenervelab/tap/hippius` | no | yes |
-| The launcher in this version, without a `hippius` on `PATH` | no, it refuses to download | yes |
-
-Snippets below that need the release are marked **after the release**. All others work today.
+The CLI command was renamed from `hipc` to `hippius` in 0.29.0. This launcher needs `hippius` 0.29.0 or later, and without one on `PATH` it downloads the pinned `v0.29.0` release. The Homebrew tap still installs `hipc` 0.28.0: until a `hippius` formula ships, install the CLI with `pip` or `uvx`.
 
 ## MCP or CLI?
 
@@ -38,17 +27,16 @@ Snippets below that need the release are marked **after the release**. All other
 
 ```sh
 # uvx, from the PyPI package `hippius`:
-claude mcp add hippius -- uvx --from hippius hipc mcp
+claude mcp add hippius -- uvx --from hippius hippius mcp
+
+# Or with the CLI installed:
+claude mcp add hippius -- hippius mcp
 
 # Or Node.js 20+, pinned to a release tag of this repository:
-claude mcp add hippius -- npx -y github:thenervelab/hippius-mcp#v0.28.0
+claude mcp add hippius -- npx -y github:thenervelab/hippius-mcp#v0.30.0
 ```
 
-**After the release**, with the CLI installed:
-
-```sh
-claude mcp add hippius -- hippius mcp
-```
+The `v0.30.0` tag of [thenervelab/hippius-mcp](https://github.com/thenervelab/hippius-mcp) runs `hippius` and pins the `v0.30.0` CLI release. The older `v0.28.0` tag runs `hipc` 0.28.0.
 
 `@hippius/mcp` is not on npm: install it from GitHub, as above.
 
@@ -59,7 +47,7 @@ claude mcp add hippius -- hippius mcp
   "mcpServers": {
     "hippius": {
       "command": "uvx",
-      "args": ["--from", "hippius", "hipc", "mcp"]
+      "args": ["--from", "hippius", "hippius", "mcp"]
     }
   }
 }
@@ -70,32 +58,27 @@ claude mcp add hippius -- hippius mcp
 ```toml
 [mcp_servers.hippius]
 command = "uvx"
-args = ["--from", "hippius", "hipc", "mcp"]
+args = ["--from", "hippius", "hippius", "mcp"]
 ```
 
 ### Install the CLI
-
-**After the release**, either of these installs the `hippius` command:
 
 ```sh
 pip install --upgrade hippius
 ```
 
-```sh
-brew trust thenervelab/tap
-brew install thenervelab/tap/hippius
-```
+The Homebrew formula `thenervelab/tap/hippius` is not published yet: the tap's `hipc` formula still installs `hipc` 0.28.0.
 
 ## Authentication
 
 Sign in once, in your own terminal. It opens a browser and stores a scoped token in `~/.hippius/config.toml` (mode `0600`), which the MCP server then uses:
 
 ```sh
-uvx --from hippius hipc auth login --web --scopes billing,compute,dns,read,registry,storage,sandbox,account
-uvx --from hippius hipc auth status
+uvx --from hippius hippius auth login --web --scopes billing,compute,dns,read,registry,storage,sandbox,account
+uvx --from hippius hippius auth status
 ```
 
-**After the release**, with the CLI installed:
+With the CLI installed, drop `uvx --from hippius`:
 
 ```sh
 hippius auth login --web --scopes billing,compute,dns,read,registry,storage,sandbox,account
@@ -112,7 +95,7 @@ Where no browser sign-in is possible, create a scoped token in the [console](htt
   "mcpServers": {
     "hippius": {
       "command": "uvx",
-      "args": ["--from", "hippius", "hipc", "mcp"],
+      "args": ["--from", "hippius", "hippius", "mcp"],
       "env": {
         "HIPPIUS_TOKEN": "<your-scoped-token>"
       }
@@ -125,7 +108,7 @@ Keep a file that holds a real token out of git, and never paste a token or key i
 
 ## Tools
 
-`tools/list` on 0.28.0 returns these 17 tools, or 16 with `--read-only`, which leaves out `hippius_sandbox_exec`:
+`tools/list` on 0.29.0 returns these 17 tools, or 16 with `--read-only`, which leaves out `hippius_sandbox_exec`:
 
 | Area | Tools |
 |---|---|
@@ -162,12 +145,12 @@ The pinned release is checked against a SHA-256 digest compiled into the launche
 
 ## Troubleshooting
 
-- **`no release to download`:** the launcher found no `hippius`, and no release ships one yet. Use `uvx --from hippius hipc mcp`.
+- **`no release to download`:** the launcher found no `hippius` and has no release pinned. Use `uvx --from hippius hippius mcp`.
 - **`no API token is configured`:** sign in as shown under [Authentication](#authentication), then restart the MCP client.
 - **A call is refused for a missing scope:** run `auth login` again with that scope in `--scopes`. `sandbox` and `account` are the ones most often missing.
 - **`hipc` is installed but the launcher does not find it:** this launcher looks only for `hippius`.
-- **`hippius` is on `PATH` but is ignored:** it may be the retired IPFS Python SDK (`hippius` 0.2.x), which installed a command of the same name. Check with `pip show hippius`, and upgrade it after the release.
-- **`uvx` runs an old version:** add `--refresh`, as in `uvx --refresh --from hippius hipc mcp`.
+- **`hippius` is on `PATH` but is ignored:** it may be the retired IPFS Python SDK (`hippius` 0.2.x), which installed a command of the same name. Check with `pip show hippius`, and upgrade it with `pip install --upgrade hippius`.
+- **`uvx` runs an old version:** add `--refresh`, as in `uvx --refresh --from hippius hippius mcp`.
 - **`confirmation_required`:** expected. Review the `dry_run` preview, then have the agent repeat the call with `"confirm": true`.
 
 More: [docs.hippius.com/cli/mcp](https://docs.hippius.com/cli/mcp).

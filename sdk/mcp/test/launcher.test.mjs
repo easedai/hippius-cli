@@ -99,7 +99,7 @@ test("bootstrapCli fails closed while no release or no digest is pinned", async 
     for (const env of [{}, skip]) {
       await assert.rejects(
         bootstrapCli({ env, homeDir, download, pinnedVersion: null, pinnedShas: {} }),
-        /no release to download.*uvx --from hippius hipc mcp.*HIPPIUS_BIN/
+        /no release to download.*uvx --from hippius hippius mcp.*HIPPIUS_BIN/
       );
     }
     for (const pinnedShas of [{}, { [target]: "" }, { [target]: "abc123" }]) {
@@ -158,16 +158,14 @@ test("bootstrapCli installs hippius only when the tarball matches the pinned dig
   }
 });
 
-test("release pin is either absent or complete, and server.json agrees with it", () => {
+test("release pin is complete, and server.json and package.json agree with it", () => {
   const server = JSON.parse(readFileSync(new URL("../server.json", import.meta.url), "utf8"));
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
   const pypi = server.packages.find((p) => p.registryType === "pypi");
+  const npm = server.packages.find((p) => p.registryType === "npm");
   const command = pypi.runtimeArguments.at(-2).value;
-  if (PINNED_CLI_VERSION === null) {
-    assert.deepEqual(PINNED_TARBALL_SHA256, {});
-    // The only wheel server.json can name today installs `hipc`.
-    assert.deepEqual([pypi.version, command], ["0.28.0", "hipc"]);
-    return;
-  }
+  // 0.29.0 is released with the `hippius` binary, so the launcher must keep a pin.
+  assert.notEqual(PINNED_CLI_VERSION, null);
   const targets = [
     ["darwin", "arm64"],
     ["darwin", "x64"],
@@ -176,9 +174,10 @@ test("release pin is either absent or complete, and server.json agrees with it",
   ].map(([platform, arch]) => resolvePlatformTarget(platform, arch));
   assert.deepEqual(Object.keys(PINNED_TARBALL_SHA256).sort(), targets.sort());
   for (const digest of Object.values(PINNED_TARBALL_SHA256)) assert.match(digest, /^[0-9a-f]{64}$/);
-  assert.equal(compareSemver(MIN_CLI_VERSION, "0.28.0"), 1, "0.28.0 only ships hipc");
+  assert.ok(compareSemver(MIN_CLI_VERSION, "0.29.0") >= 0, "releases before 0.29.0 ship only hipc");
   assert.ok(compareSemver(PINNED_CLI_VERSION, MIN_CLI_VERSION) >= 0);
   assert.deepEqual([pypi.version, command], [PINNED_CLI_VERSION, "hippius"]);
+  assert.deepEqual([server.version, npm.version], [pkg.version, pkg.version]);
 });
 
 test("isTurnedOn reads the install switches as install.sh does", () => {

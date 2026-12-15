@@ -28,12 +28,13 @@ import { pipeline } from "node:stream/promises";
 export const MIN_CLI_VERSION = "0.29.0";
 
 /**
- * CLI release the launcher downloads when no `hippius` is installed, or `null` while no
- * release ships a `hippius` binary. While it is `null`, `bootstrapCli` refuses to download.
+ * CLI release the launcher downloads when no `hippius` is installed. While it is `null`,
+ * `bootstrapCli` refuses to download.
  *
- * At the first release that ships `hippius`, in one commit: set this to that version, raise
- * `MIN_CLI_VERSION` to it, and fill all four `PINNED_TARBALL_SHA256` entries. The "release
- * pin" test fails on a partial update.
+ * To move the pin, in one commit: set this to the new version, fill all four
+ * `PINNED_TARBALL_SHA256` entries from that release's `SHA256SUMS` (after checking its
+ * Sigstore bundle), and set the `server.json` PyPI version to match. The "release pin" test
+ * fails on a partial update.
  * @type {string | null}
  */
 export const PINNED_CLI_VERSION = "0.29.0";
@@ -303,14 +304,13 @@ export function findInstalledCli(opts = {}) {
 function installHint(minVersion, pinnedVersion) {
   if (pinnedVersion === null) {
     return (
-      "no CLI release ships the 'hippius' command yet: run 'uvx --from hippius hipc mcp' until " +
-      "one does, or build the CLI yourself and put hippius on PATH or set HIPPIUS_BIN"
+      "run 'uvx --from hippius hippius mcp', or install hippius ('pip install -U hippius') " +
+      "and put it on PATH or set HIPPIUS_BIN"
     );
   }
   return (
-    `install hippius >= ${minVersion} yourself ('pip install -U hippius', or ` +
-    "'brew trust thenervelab/tap' then 'brew install thenervelab/tap/hippius') " +
-    "and put it on PATH or set HIPPIUS_BIN"
+    `install hippius >= ${minVersion} yourself ('pip install -U hippius') ` +
+    "and put it on PATH or set HIPPIUS_BIN, or run 'uvx --from hippius hippius mcp'"
   );
 }
 

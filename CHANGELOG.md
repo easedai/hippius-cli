@@ -6,6 +6,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `@hippius/mcp` (`sdk/mcp`): the README, the launcher's install hints and its tests now match the `hippius` 0.29.0 pin: `uvx --from hippius hippius mcp` is the primary setup, `npx` points at the `hippius-mcp` `v0.30.0` tag, and the Homebrew `hippius` formula is marked as not yet published.
+
 ## [0.30.0] - 2026-12-15
 
 ### Added
