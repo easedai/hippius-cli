@@ -433,6 +433,40 @@ fn the_install_one_liner_is_the_scripts_own() {
     }
 }
 
+/// Each page that installs the Python SDK from GitHub names the tag of this version's release,
+/// so what it installs is what was released, and a version bump that leaves an old tag in a
+/// page fails here.
+#[test]
+fn the_python_sdk_install_names_this_versions_tag() {
+    let pages = [
+        INSTALL_PAGES[0],
+        INSTALL_PAGES[1],
+        (
+            "sdk/python/README.md",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../sdk/python/README.md"
+            )),
+        ),
+        (
+            "packaging/pypi/README.md",
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../packaging/pypi/README.md"
+            )),
+        ),
+    ];
+    let pinned = concat!(
+        "pip install \"git+https://github.com/thenervelab/hippius-cli.git@v",
+        env!("CARGO_PKG_VERSION"),
+        "#subdirectory=sdk/python\""
+    );
+    for (page, text) in pages {
+        let installs = text.matches("git+https://").count();
+        assert_eq!((installs, text.matches(pinned).count()), (1, 1), "{page}");
+    }
+}
+
 /// The repository's prose files, read at compile time. A merge that leaves conflict markers
 /// in Rust fails to build, but one in a Markdown file passed every test once, so they are
 /// checked here.
