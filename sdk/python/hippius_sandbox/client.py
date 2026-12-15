@@ -578,16 +578,23 @@ class Sandbox:
     def verify_receipt(
         receipt_file: str | Path,
         *,
+        expected_owner_pk: str,
         expected_measurement: str | None = None,
-        expected_owner_pk: str | None = None,
         hipc_bin: str = "hipc",
     ) -> ReceiptVerification:
+        """Verify offline that the owner of `expected_owner_pk` signed the receipt.
+
+        Get the key from that owner (`owner_ed25519_pk` of the sandbox), not from the receipt.
+        """
         opts = SandboxClientOptions(hipc_bin=hipc_bin)
-        args: list[str] = ["sandbox", "verify-receipt", f"--receipt-file={receipt_file}"]
+        args: list[str] = [
+            "sandbox",
+            "verify-receipt",
+            f"--receipt-file={receipt_file}",
+            f"--expected-owner-pk={expected_owner_pk}",
+        ]
         if expected_measurement:
             args.append(f"--expected-measurement={expected_measurement}")
-        if expected_owner_pk:
-            args.append(f"--expected-owner-pk={expected_owner_pk}")
         doc = _run_hipc(opts, args)
         return ReceiptVerification.from_dict(doc)
 

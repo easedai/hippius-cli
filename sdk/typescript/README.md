@@ -28,7 +28,10 @@ try {
   });
   console.log(res.stdout); // "42\n"
 
-  const verdict = await Sandbox.verifyReceipt("receipt.json");
+  // Whoever verifies a receipt names the owner it must come from.
+  const verdict = await Sandbox.verifyReceipt("receipt.json", {
+    expectedOwnerPk: String(sbx.data.owner_ed25519_pk),
+  });
   console.log(verdict.verified); // true
 
   const job = await sbx.execDetach(["node", "-e", "setInterval(() => {}, 1000)"]);

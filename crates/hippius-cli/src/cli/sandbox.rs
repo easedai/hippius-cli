@@ -76,7 +76,10 @@ pub(crate) enum Sandbox {
     /// POST /api/compute/sandboxes/<sandbox_id>/tunnel-ticket/ by default, or directly to
     /// https://<wt0_ip>:8443 over the account's enrolled isolated private network with --direct) and
     /// streams NDJSON from POST /v1/exec. Commands, environment variables, and output are
-    /// encrypted end-to-end to the attested guest key.
+    /// encrypted end-to-end to the attested guest key. With HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS
+    /// set to one or more comma-separated 64-character lowercase hex digests, every command that
+    /// verifies a sandbox accepts only one whose measured_cmdline names one of them as its
+    /// dm-verity.root; a value that is empty or malformed exits 2 usage.
     ///
     /// By default the words after -- are sent as an executable and argv vector without a shell;
     /// with --shell they are joined by spaces and executed under /bin/bash -lc. With --detach, the
@@ -132,18 +135,23 @@ pub(crate) enum Sandbox {
         "hipc sandbox forward sbx_0123456789abcdef01234567 --local-port 8080 --remote-port 8000 --max-connections 1",
     ]))]
     Forward(SandboxForward),
-    /// Verify a hardware-attested sandbox execution receipt offline without an API token
+    /// Verify offline that a sandbox execution receipt is the statement of the owner you name
     ///
     /// Reads a hippius.sandbox-exec-receipt.v1 JSON file written by hipc sandbox exec
-    /// --receipt-out, verifies the embedded AMD ARK -> ASK -> VCEK certificate chain and ECDSA
-    /// P-384 SEV-SNP attestation report signature (requiring VMPL 0, debug disabled, migration
-    /// agent disabled, and the built-in TCB floor), checks REPORT_DATA binding to
-    /// ratls_spki_sha256 and measured_cmdline binding to owner_public_key_hex and vm_id, and
-    /// verifies the owner's Ed25519 HIPPIUS_SANDBOX_EXEC_RECEIPT_V1 signature over the command and
-    /// I/O SHA-256 digests. Touching no network and needing no login, it exits 0 when valid and 1
-    /// validation on any tamper or mismatch.
+    /// --receipt-out. The receipt is the sandbox owner's statement: the client that ran the command
+    /// signed the command, its exit code, the SHA-256 digests of its input and output, and the time
+    /// with the owner's Ed25519 key, and the sandbox itself signs none of it. So
+    /// --expected-owner-pk names the owner to believe, and verified says that this owner signed
+    /// exactly this receipt.
+    ///
+    /// It also verifies the attestation evidence the receipt carries: the AMD ARK -> ASK -> VCEK
+    /// certificate chain and ECDSA P-384 SEV-SNP report signature (requiring VMPL 0, debug
+    /// disabled, migration agent disabled, and the built-in TCB floor), REPORT_DATA binding to
+    /// ratls_spki_sha256, and the owner key and vm_id named in measured_cmdline. A receipt with a
+    /// field hipc does not know is refused. Touching no network and needing no login, it exits 0
+    /// when valid and 1 validation on any tamper or mismatch.
     #[command(after_help = examples(&[
-        "hipc sandbox verify-receipt --receipt-file receipt.json",
+        "hipc sandbox verify-receipt --receipt-file receipt.json --expected-owner-pk 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     ]))]
     VerifyReceipt(SandboxVerifyReceipt),
     /// Copy a file between the local machine and a ready confidential sandbox over end-to-end RA-TLS
@@ -463,7 +471,7 @@ pub(crate) struct SandboxExec {
     /// job_id and pid at once
     #[arg(long, conflicts_with_all = ["timeout", "receipt_out"])]
     pub(crate) detach: bool,
-    /// Write a mode-0600 signed hardware-attested execution receipt JSON file to this new path
+    /// Write a mode-0600 execution receipt, signed with the owner key, to this new JSON file
     #[arg(long, alias = "receipt-file", value_name = "PATH", value_parser = receipt_out_file)]
     pub(crate) receipt_out: Option<PathBuf>,
     /// Connect directly over this device's enrolled isolated private network (https://<wt0_ip>:8443)
@@ -625,10 +633,11 @@ pub(crate) struct SandboxVerifyReceipt {
     /// hex digest
     #[arg(long, value_name = "HEX", value_parser = hex48_lower)]
     pub(crate) expected_measurement: Option<String>,
-    /// Require the receipt signer and measured_cmdline owner public key to match this 64-character
-    /// lowercase hex Ed25519 public key
+    /// The Ed25519 public key of the sandbox owner whose receipt this must be, as 64 lowercase hex
+    /// characters: get it from that owner (owner_ed25519_pk in hipc sandbox get), not from the
+    /// receipt
     #[arg(long, value_name = "HEX", value_parser = hex32_lower)]
-    pub(crate) expected_owner_pk: Option<String>,
+    pub(crate) expected_owner_pk: String,
 }
 
 /// Arguments and flags of `hipc sandbox cp`.

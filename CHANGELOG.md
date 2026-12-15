@@ -6,6 +6,19 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versio
 
 ## [Unreleased]
 
+### Changed
+
+- `hipc sandbox verify-receipt` needs `--expected-owner-pk <HEX>`, the public key of the sandbox owner whose receipt it must be, and exits 2 `usage` without it. A receipt is that owner's signed statement of the command, its exit code, and its input and output digests, and the help now says so and says where to get the key (`owner_ed25519_pk` in `hipc sandbox get`, from the owner). In the SDKs, `expected_owner_pk` (Python) and `expectedOwnerPk` (TypeScript) are required too. A receipt with a field `hipc` does not know is refused with `validation`. Receipts written by 0.25.0 and later verify as before.
+- `HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS` is documented (tenet 8 and `hipc sandbox exec --help`), and a value that is empty, malformed, or not UTF-8 exits 2 `usage` before anything is sent, as every malformed `HIPPIUS_*` variable does (tenet 4). A malformed one was `validation` after the sandbox was read, and an empty one was ignored.
+- `hipc sandbox create` does not generate its owner key when `~/.config` can be written by another user: it exits 2 `usage` with the `chmod` that fixes it, as for the key's own directory, and launches nothing. A `~/.config` that only the user's private group can write (mode 0775 on Ubuntu and Debian) is accepted, and a key that exists is read as before.
+
+### Fixed
+
+- The sandbox tunnel (`hipc sandbox exec`, `cp`, `ls`, `rm`, `jobs`, `forward`, and `convert-to-vm`), `hipc compute vms ssh`, and the VM unlock session connect through the `http` or `https` proxy that `ALL_PROXY`, `HTTPS_PROXY`, or `HTTP_PROXY` names, and honour `NO_PROXY`, as the API requests do. They dialed the host directly, so they failed on a machine that reaches the network only through a proxy. `--direct` still connects to the private network address.
+- A `hipc sandbox` command that reads a sandbox before it acts (`exec`, `cp`, `ls`, `rm`, `jobs`, `forward`, `convert-to-vm`, and the wait of `start`) exits 1 `internal` when the API answers with the document of another sandbox or with no `sandbox_id`, as the wait of `hipc sandbox create` already did.
+- A file read from a sandbox whose answer has no length and whose connection ends without a TLS close exits 1 `unavailable` instead of passing for the whole file. An answer that shows its own end (a JSON document, the `done` event of a command) is accepted as before.
+- The hint of the promo-trial launch limit (`429`, `trial_daily_account_limit`) of `hipc sandbox create` says that a launch frees up 24 hours after the oldest of the last 3, whose `created_at` `hipc sandbox list` shows; it said after midnight UTC, but the limit is 3 launches in any 24 hours ([#208](https://github.com/thenervelab/hippius-cli/issues/208)).
+
 ## [0.28.0] - 2026-12-15
 
 ### Added

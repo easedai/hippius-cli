@@ -1867,7 +1867,7 @@ dry_run_checks() {
     "GET $(route "sandbox forward" GET sbx_0123456789abcdef01234567)" \
     "POST $(route_ending "sandbox forward" POST /tunnel-ticket/ sbx_0123456789abcdef01234567)"
   offline "sandbox verify-receipt --dry-run" 0 --dry-run sandbox verify-receipt \
-    --receipt-file "$dir/message"
+    --receipt-file "$dir/message" --expected-owner-pk 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
   expect "sandbox verify-receipt dry-run action" \
     '.dry_run == true and .action == "verify_sandbox_receipt"'
   offline "dns prices --dry-run" 0 --dry-run dns prices

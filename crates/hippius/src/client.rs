@@ -1545,7 +1545,7 @@ const PROXY_VARIABLES: [&str; 6] = [
 /// # Errors
 ///
 /// `usage` when the first set variable is not an `http` or `https` proxy URL.
-fn proxy_from_env() -> Result<Option<ureq::Proxy>> {
+pub(crate) fn proxy_from_env() -> Result<Option<ureq::Proxy>> {
     let Some((name, value)) = PROXY_VARIABLES.iter().find_map(|name| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())

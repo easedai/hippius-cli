@@ -169,7 +169,7 @@ A stored token belongs to the API origin it was stored for and is sent only ther
 
 One token can act in several accounts. `hipc account list` shows them; `--account <id>` picks one for a run and `hipc account use <account_id>` for the profile; `self` goes back to the token's own. A project and a billing account are picked the same way, with `--project`, `--billing`, `HIPPIUS_PROJECT`, `HIPPIUS_BILLING`, or `hipc account projects use` and `hipc account billing-accounts use`; `default` goes back to the account itself. Switching accounts clears a stored project and billing account.
 
-Precedence is flag, then environment, then the profile. The variables are `HIPPIUS_TOKEN`, `HIPPIUS_TOKEN_ORIGIN`, `HIPPIUS_ACCOUNT`, `HIPPIUS_PROJECT`, `HIPPIUS_BILLING`, `HIPPIUS_API_URL`, `HIPPIUS_PROFILE`, and `HIPPIUS_CONFIG`.
+Precedence is flag, then environment, then the profile. The variables are `HIPPIUS_TOKEN`, `HIPPIUS_TOKEN_ORIGIN`, `HIPPIUS_ACCOUNT`, `HIPPIUS_PROJECT`, `HIPPIUS_BILLING`, `HIPPIUS_API_URL`, `HIPPIUS_PROFILE`, and `HIPPIUS_CONFIG`. One more has no flag: `HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS`, one or more comma-separated `dm-verity.root` digests (64 lowercase hex characters each). When it is set, every `hipc sandbox` command that verifies a sandbox accepts only one whose `measured_cmdline` names one of them; unset, any is accepted; set to nothing, or to a value `hipc` cannot read, it is `usage` and nothing is sent.
 
 The config file is `~/.hippius/config.toml`, or the path in `HIPPIUS_CONFIG`. It holds tokens, so `hipc` guards it as OpenSSH guards a private key:
 

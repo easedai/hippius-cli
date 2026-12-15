@@ -8,8 +8,8 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs as _};
-use std::sync::{Arc, Weak};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs as _};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use base64ct::{Base64, Encoding as _};
@@ -18,12 +18,13 @@ use serde::Deserialize;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs};
 use ureq::unversioned::transport::time::Instant as UreqInstant;
 use ureq::unversioned::transport::{
-    Buffers, ConnectionDetails, Connector as _, Either, LazyBuffers, NextTimeout, RustlsConnector,
-    ShutdownHandle, Transport, TransportAdapter,
+    Buffers, ConnectProxyConnector, ConnectionDetails, Connector as _, Either, LazyBuffers,
+    NextTimeout, RustlsConnector, ShutdownHandle, Transport, TransportAdapter,
 };
 use zeroize::Zeroizing;
 
 use crate::app_verify::ratls::IO_TIMED_OUT;
+use crate::client::proxy_from_env;
 use crate::encode::percent_encode;
 use crate::error::{Error, Failure, Result};
 use crate::url::without_query_values;
@@ -91,6 +92,15 @@ enum PollFrame {
 struct RawTcpTransport {
     sock: TcpStream,
     buffers: LazyBuffers,
+}
+
+impl RawTcpTransport {
+    fn new(sock: TcpStream) -> Self {
+        Self {
+            sock,
+            buffers: LazyBuffers::new(16 * 1024, 16 * 1024),
+        }
+    }
 }
 
 impl Transport for RawTcpTransport {
@@ -183,7 +193,7 @@ impl WsByteStream {
     /// auth/rate-limit/timeout/unavailable [`Error`] if TLS, HTTP upgrade, or server readiness
     /// fails.
     pub fn connect(ws_url: &str, ticket: &str, deadline: Instant) -> Result<Self> {
-        let config = ureq::config::Config::default();
+        let config = tunnel_config()?;
         Self::connect_with_config(
             (ws_url, ticket, None),
             deadline,
@@ -207,7 +217,7 @@ impl WsByteStream {
         api_origin_url: &str,
         deadline: Instant,
     ) -> Result<Self> {
-        let config = ureq::config::Config::default();
+        let config = tunnel_config()?;
         Self::connect_with_config(
             (ws_url, ticket, Some(api_origin_url)),
             deadline,
@@ -231,7 +241,7 @@ impl WsByteStream {
         api_origin_url: &str,
         deadline: Instant,
     ) -> Result<Self> {
-        let config = ureq::config::Config::default();
+        let config = tunnel_config()?;
         Self::connect_with_config_inner(
             (ws_url, ticket, Some(api_origin_url), true, true),
             deadline,
@@ -256,7 +266,7 @@ impl WsByteStream {
         api_origin_url: &str,
         deadline: Instant,
     ) -> Result<Self> {
-        let config = ureq::config::Config::default();
+        let config = tunnel_config()?;
         Self::connect_with_config_inner(
             (ws_url, ticket, Some(api_origin_url), false, false),
             deadline,
@@ -1297,32 +1307,42 @@ fn validate_resolved_addrs(addrs: &[SocketAddr], use_tls: bool, bare_host: &str)
     Ok(())
 }
 
+/// Connects to the first of `addrs` that answers; `target` names what is dialed in an error.
 fn connect_first_reachable(
     addrs: &[SocketAddr],
     deadline: Instant,
-    host_header: &str,
-) -> Result<(TcpStream, SocketAddr)> {
+    target: &str,
+) -> Result<TcpStream> {
     let mut last_detail = "no reachable address".to_owned();
-    for (idx, &addr) in addrs.iter().enumerate() {
+    for (idx, addr) in addrs.iter().enumerate() {
         let left = remaining_deadline(deadline)?;
         let rem_addrs = u32::try_from(addrs.len() - idx).unwrap_or(1);
         let attempt = (left / rem_addrs).max(Duration::from_millis(50)).min(left);
-        match TcpStream::connect_timeout(&addr, attempt) {
-            Ok(sock) => return Ok((sock, addr)),
+        match TcpStream::connect_timeout(addr, attempt) {
+            Ok(sock) => return Ok(sock),
             Err(err) => last_detail = err.to_string(),
         }
     }
     Err(Error::new(
         Failure::Unavailable,
-        format!("cannot connect to sandbox tunnel at `{host_header}`: {last_detail}"),
+        format!("cannot connect to {target}: {last_detail}"),
     ))
 }
 
-fn connect_outer(
-    parsed: &ParsedWsUrl,
-    deadline: Instant,
-    tls_ureq_config: &ureq::config::Config,
-) -> Result<(OuterIo, TcpStream)> {
+/// Dials the first of `addrs` that answers and arms both timeouts with the time left. Returns
+/// the socket and a second handle to it, through which the reader sets its timeouts.
+fn dial(addrs: &[SocketAddr], deadline: Instant, target: &str) -> Result<(TcpStream, TcpStream)> {
+    let sock = connect_first_reachable(addrs, deadline, target)?;
+    drop(sock.set_nodelay(true));
+    let raw_sock = sock.try_clone().map_err(map_upgrade_io_err)?;
+    let left = remaining_deadline(deadline)?;
+    tolerate_disconnected_sockopt(raw_sock.set_read_timeout(Some(left)))
+        .and_then(|()| tolerate_disconnected_sockopt(raw_sock.set_write_timeout(Some(left))))
+        .map_err(map_upgrade_io_err)?;
+    Ok((sock, raw_sock))
+}
+
+fn dial_tunnel_host(parsed: &ParsedWsUrl, deadline: Instant) -> Result<(TcpStream, TcpStream)> {
     let resolved: Vec<SocketAddr> = (parsed.bare_host.as_str(), parsed.port)
         .to_socket_addrs()
         .map_err(|err| {
@@ -1336,18 +1356,101 @@ fn connect_outer(
         })?
         .collect();
     validate_resolved_addrs(&resolved, parsed.use_tls, &parsed.bare_host)?;
-    let (sock, addr) = connect_first_reachable(&resolved, deadline, &parsed.host_header)?;
-    drop(sock.set_nodelay(true));
-    let raw_sock = sock.try_clone().map_err(map_upgrade_io_err)?;
-    let left = remaining_deadline(deadline)?;
-    tolerate_disconnected_sockopt(raw_sock.set_read_timeout(Some(left)))
-        .and_then(|()| tolerate_disconnected_sockopt(raw_sock.set_write_timeout(Some(left))))
-        .map_err(map_upgrade_io_err)?;
+    let target = format!("sandbox tunnel at `{}`", parsed.host_header);
+    dial(&resolved, deadline, &target)
+}
+
+/// The settings of a tunnel connection: the proxy the API client uses for an `https` origin,
+/// `NO_PROXY` included, and its user agent on the proxy's `CONNECT`.
+///
+/// # Errors
+///
+/// `usage` when a proxy variable names a proxy `hipc` does not use, as [`proxy_from_env`] says.
+fn tunnel_config() -> Result<ureq::config::Config> {
+    Ok(ureq::config::Config::builder()
+        .proxy(proxy_from_env()?)
+        .user_agent(concat!("hipc/", env!("CARGO_PKG_VERSION")))
+        .build())
+}
+
+/// Opens the connection the WebSocket runs on. A `wss://` URL goes through the proxy `config`
+/// names, unless its `NO_PROXY` exempts the host; a `ws://` one is loopback and goes direct, as
+/// the API client does with a plain `http` origin.
+fn connect_outer(
+    parsed: &ParsedWsUrl,
+    deadline: Instant,
+    config: &ureq::config::Config,
+) -> Result<(OuterIo, TcpStream)> {
     if !parsed.use_tls {
+        let (sock, raw_sock) = dial_tunnel_host(parsed, deadline)?;
         return Ok((OuterIo::Plain(sock), raw_sock));
     }
-    let tls_adapter = wrap_ureq_rustls(sock, addr, &parsed.origin_uri, tls_ureq_config)?;
+    let uri = tls_uri(&parsed.origin_uri)?;
+    let proxied = connect_through_proxy(&uri, deadline, config)?;
+    let (transport, raw_sock) = if let Some(proxied) = proxied {
+        proxied
+    } else {
+        let (sock, raw_sock) = dial_tunnel_host(parsed, deadline)?;
+        (RawTcpTransport::new(sock).boxed(), raw_sock)
+    };
+    let tls_adapter = wrap_ureq_rustls(transport, &uri, config)?;
     Ok((OuterIo::Tls(Box::new(tls_adapter)), raw_sock))
+}
+
+/// What the proxy's dial came to, left by the connector chain for [`connect_through_proxy`]:
+/// the second handle to the socket, or the error `ureq` cannot carry.
+type Dialed = Arc<Mutex<Option<Result<TcpStream>>>>;
+
+/// Opens a `CONNECT` tunnel to `uri` through the proxy of `config`, or returns `None` when it
+/// names none or its `NO_PROXY` exempts the host. `ureq`'s own connector decides that and speaks
+/// to the proxy, as it does for the API client; only the dial is ours, since the reader needs a
+/// handle to the socket.
+fn connect_through_proxy(
+    uri: &ureq::http::Uri,
+    deadline: Instant,
+    config: &ureq::config::Config,
+) -> Result<Option<(Box<dyn Transport>, TcpStream)>> {
+    let dialed = Dialed::default();
+    let run_connector = {
+        let dialed = Arc::clone(&dialed);
+        move |details: &ConnectionDetails<'_>| {
+            // Host and port only: the proxy's URL can hold a password.
+            let host = details.uri.host().unwrap_or_default();
+            let result = dial(&details.addrs, deadline, &format!("the proxy `{host}`"));
+            let (sock, raw_sock) = match result {
+                Ok((sock, raw_sock)) => (Some(sock), Ok(raw_sock)),
+                Err(err) => (None, Err(err)),
+            };
+            *dialed.lock().unwrap_or_else(PoisonError::into_inner) = Some(raw_sock);
+            let sock = sock.ok_or(ureq::Error::ConnectionFailed)?;
+            // TLS to the proxy itself, when its URL is `https`.
+            RustlsConnector::default()
+                .connect(details, Some(RawTcpTransport::new(sock)))?
+                .map(Transport::boxed)
+                .ok_or(ureq::Error::ConnectionFailed)
+        }
+    };
+    let connected = with_details(uri, config, Arc::new(run_connector), |details| {
+        ConnectProxyConnector::default().connect(details, None::<()>)
+    });
+    let dialed = dialed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .transpose()?;
+    Ok(connected.map_err(map_proxy_err)?.map(|transport| {
+        let raw_sock = dialed.expect("a proxied connection runs the connector, which dials");
+        (transport.boxed(), raw_sock)
+    }))
+}
+
+fn tls_uri(origin_uri: &str) -> Result<ureq::http::Uri> {
+    origin_uri.try_into().map_err(|err| {
+        Error::new(
+            Failure::Validation,
+            format!("invalid sandbox tunnel TLS URI: {err}"),
+        )
+    })
 }
 
 fn unused_run_connector(
@@ -1366,49 +1469,68 @@ fn noop_register_shutdown(
     Ok(())
 }
 
-fn wrap_ureq_rustls(
-    sock: TcpStream,
-    addr: SocketAddr,
-    origin_uri: &str,
+/// How `ureq` opens a connection to a proxy (`ConnectionDetails::run_connector`).
+type RunConnector = dyn Fn(&ConnectionDetails<'_>) -> std::result::Result<Box<dyn Transport>, ureq::Error>
+    + Send
+    + Sync;
+
+/// Runs `connect`, one of `ureq`'s connectors, for a connection to `uri`. No address of `uri` is
+/// given: a TLS connector takes none, and a `CONNECT` proxy resolves the host itself.
+fn with_details<R>(
+    uri: &ureq::http::Uri,
     config: &ureq::config::Config,
-) -> Result<TransportAdapter> {
-    let uri: ureq::http::Uri = origin_uri.try_into().map_err(|err| {
-        Error::new(
-            Failure::Validation,
-            format!("invalid sandbox tunnel TLS URI: {err}"),
-        )
-    })?;
-    let resolver = DefaultResolver::default();
-    let mut addrs = ResolvedSocketAddrs::from_fn(|_| addr);
-    addrs.push(addr);
-    let current_time: Arc<dyn Fn() -> UreqInstant + Send + Sync> = Arc::new(UreqInstant::now);
-    let details = ConnectionDetails {
-        uri: &uri,
-        addrs,
+    run_connector: Arc<RunConnector>,
+    connect: impl FnOnce(&ConnectionDetails<'_>) -> R,
+) -> R {
+    connect(&ConnectionDetails {
+        uri,
+        addrs: ResolvedSocketAddrs::from_fn(|_| (Ipv4Addr::UNSPECIFIED, 0).into()),
         config,
         request_level: false,
-        resolver: &resolver,
+        resolver: &DefaultResolver::default(),
         now: UreqInstant::now(),
         timeout: NextTimeout::default(),
-        current_time: Arc::clone(&current_time),
-        run_connector: Arc::new(unused_run_connector),
+        current_time: Arc::new(UreqInstant::now),
+        run_connector,
         register_shutdown: Arc::new(noop_register_shutdown),
-    };
-    let raw_tcp = RawTcpTransport {
-        sock,
-        buffers: LazyBuffers::new(16 * 1024, 16 * 1024),
-    };
-    let connector = RustlsConnector::default();
-    match connector.connect(&details, Some(raw_tcp)) {
-        Ok(Some(Either::B(tls_transport))) => {
-            Ok(TransportAdapter::new(tls_transport.boxed(), current_time))
-        }
+    })
+}
+
+fn wrap_ureq_rustls(
+    transport: Box<dyn Transport>,
+    uri: &ureq::http::Uri,
+    config: &ureq::config::Config,
+) -> Result<TransportAdapter> {
+    let connected = with_details(uri, config, Arc::new(unused_run_connector), |details| {
+        RustlsConnector::default().connect(details, Some(transport))
+    });
+    match connected {
+        Ok(Some(Either::B(tls_transport))) => Ok(TransportAdapter::new(
+            tls_transport.boxed(),
+            Arc::new(UreqInstant::now),
+        )),
         Ok(Some(Either::A(_)) | None) => Err(Error::new(
             Failure::Unavailable,
             "sandbox tunnel failed to negotiate outer TLS",
         )),
         Err(err) => Err(map_outer_tls_err(err)),
     }
+}
+
+/// The error of a proxy that did not open the tunnel. `ureq`'s text for it names the answer's
+/// status, never the proxy's URL.
+fn map_proxy_err(err: ureq::Error) -> Error {
+    let error = match err {
+        ureq::Error::Io(io_err) => map_upgrade_io_err(io_err),
+        other => Error::new(
+            Failure::Unavailable,
+            format!("the proxy did not open a connection for the sandbox tunnel: {other}"),
+        ),
+    };
+    error.with_hint(
+        "allow `CONNECT` to the API host on port 443 in the proxy, or exempt the host with \
+         `NO_PROXY` if this machine can reach it directly",
+    )
 }
 
 fn map_outer_tls_err(err: ureq::Error) -> Error {

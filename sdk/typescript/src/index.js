@@ -337,13 +337,18 @@ export class Sandbox {
       .map((item) => new Sandbox(item, options));
   }
 
-  static async verifyReceipt(receiptFile, options = {}) {
-    const args = ["sandbox", "verify-receipt", `--receipt-file=${receiptFile}`];
+  static async verifyReceipt(receiptFile, options) {
+    if (!options?.expectedOwnerPk) {
+      throw new TypeError("verifyReceipt requires options.expectedOwnerPk");
+    }
+    const args = [
+      "sandbox",
+      "verify-receipt",
+      `--receipt-file=${receiptFile}`,
+      `--expected-owner-pk=${options.expectedOwnerPk}`,
+    ];
     if (options.expectedMeasurement) {
       args.push(`--expected-measurement=${options.expectedMeasurement}`);
-    }
-    if (options.expectedOwnerPk) {
-      args.push(`--expected-owner-pk=${options.expectedOwnerPk}`);
     }
     return await runHipc({ hipcBin: options.hipcBin }, args);
   }

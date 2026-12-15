@@ -294,6 +294,7 @@ test("Sandbox TypeScript SDK covers lifecycle, jobs, files, receipts, AsyncDispo
     });
     assert.equal(verdict.verified, true);
     assert.equal(verdict.product, "Genoa");
+    await assert.rejects(Sandbox.verifyReceipt("rcpt.json", { hipcBin: binPath }), TypeError);
 
     // Fallback id, string command shell mode, direct + ownerKeyFile flags, and input validation
     assert.throws(() => new Sandbox({ sandbox_id: "" }), TypeError);
