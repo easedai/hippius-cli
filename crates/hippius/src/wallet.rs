@@ -1,20 +1,27 @@
-//! A Bittensor hotkey's sr25519 key, read from its BIP-39 phrase, and the signature of a gamma
-//! link challenge; the guards that spot a seed phrase on the command line or in a support
-//! ticket; and the idempotency key of a hAlpha buy.
+//! A Substrate sr25519 key and BIP-44 (`m/44'/60'/0'/0/0`) Ethereum `secp256k1` key, read from a
+//! BIP-39 phrase, for signing a Bittensor gamma hotkey link challenge or a headless Hippius
+//! dual-signature wallet sign-in challenge; generation and private-file storage of a 12-word
+//! wallet phrase; and the guards that spot a seed phrase on the command line or in a support
+//! ticket.
 //!
-//! The key is derived as Substrate's `from_phrase` derives it with no password, the way
+//! The Substrate key is derived as Substrate's `from_phrase` derives it with no password, the way
 //! `btcli` makes a hotkey: the mini secret is PBKDF2-HMAC-SHA512 of the BIP-39 entropy (not
 //! of the BIP-39 seed), salted with `mnemonic`, 2048 rounds, cut to 32 bytes (as
 //! `substrate-bip39` computes it), and expanded in Ed25519 mode. The address is SS58 with the
-//! generic prefix 42.
+//! generic prefix 42. For [`WalletKey`], the Ethereum key is derived along `m/44'/60'/0'/0/0`
+//! from the standard BIP-39 seed so that Console, Desktop, Drive, and `hippius auth wallet` map the
+//! same 12 words to the exact same `ethereum_address` and `substrate_address`.
 //!
-//! The phrase is never kept: [`Hotkey::from_phrase`] reads it into the key, and clears every
-//! buffer of its own that held the phrase, its entropy, or the stretched secret. No message
-//! quotes the phrase, and no error of a library it passes through is passed on.
+//! The phrase is never kept: [`Hotkey::from_phrase`] and [`WalletKey::from_phrase`] read
+//! it into the key, and clear every buffer of their own that held the phrase, its entropy, or
+//! the stretched secret. No message quotes the phrase, and no error of a library it passes
+//! through is passed on.
 //!
-//! The key signs with the same sr25519 context a chain extrinsic is signed in, so
+//! The Substrate key signs with the same sr25519 context a chain extrinsic is signed in, so
 //! [`Hotkey::sign_gamma_link`] signs only a message that reads as the link challenge of its own
-//! hotkey ([`check_gamma_link`]).
+//! hotkey, and [`WalletKey::sign_wallet_login`] signs only a Hippius wallet sign-in challenge.
+
+mod evm;
 
 use std::fmt;
 use std::path::Path;
@@ -66,7 +73,11 @@ impl Hotkey {
     /// `usage` when `text` is not a BIP-39 phrase: the message names the source and, for an
     /// unknown word, its position, and never quotes a word.
     pub fn from_phrase(text: &str, source: &Source) -> Result<Self> {
-        let mnemonic = parse(text, source)?;
+        let mnemonic = parse(text, source, "hotkey")?;
+        Ok(Self::from_mnemonic(&mnemonic))
+    }
+
+    fn from_mnemonic(mnemonic: &Mnemonic) -> Self {
         let (mut entropy, length) = mnemonic.to_entropy_array();
         let mut stretched = Zeroizing::new([0_u8; 64]);
         pbkdf2::pbkdf2_hmac::<Sha512>(&entropy[..length], b"mnemonic", 2048, &mut stretched[..]);
@@ -75,10 +86,10 @@ impl Hotkey {
             .expect("a mini secret is any 32 bytes")
             .expand_to_keypair(ExpansionMode::Ed25519);
         let ss58_address = ss58(&sr25519.public.to_bytes());
-        Ok(Self {
+        Self {
             sr25519,
             ss58_address,
-        })
+        }
     }
 
     /// The SS58 address with prefix 42: the hotkey.
@@ -112,6 +123,99 @@ impl Hotkey {
                 .sign_simple(SIGNING_CONTEXT, message.as_bytes())
                 .to_bytes())
         ))
+    }
+}
+
+/// Dual-key Hippius wallet identity derived from one BIP-39 phrase: Substrate `sr25519` (SS58
+/// prefix 42) and BIP-44 `m/44'/60'/0'/0/0` Ethereum `secp256k1` (EIP-55 checksummed `0x...`).
+/// `Debug` prints only the two public addresses.
+pub struct WalletKey {
+    hotkey: Hotkey,
+    evm: evm::EvmKey,
+}
+
+impl fmt::Debug for WalletKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalletKey")
+            .field("evm_address", &self.evm.address())
+            .field("ss58_address", &self.hotkey.ss58_address())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The EIP-191 Ethereum signature and raw-bytes Substrate `sr25519` signature produced by
+/// [`WalletKey::sign_wallet_login`]. `Debug` omits both signature values.
+pub struct WalletSignatures {
+    /// EIP-191 recoverable `secp256k1` signature (`0x` + 130 hex digits, `v = 27 + recid`,
+    /// EIP-2 low-`s`).
+    pub signature: Zeroizing<String>,
+    /// Raw-bytes Substrate `sr25519` signature (`0x` + 128 hex digits, no `<Bytes>` wrapper).
+    pub substrate_signature: Zeroizing<String>,
+}
+
+impl fmt::Debug for WalletSignatures {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalletSignatures").finish_non_exhaustive()
+    }
+}
+
+impl WalletKey {
+    /// Derives both the Substrate `sr25519` keypair and the BIP-44 `m/44'/60'/0'/0/0` Ethereum
+    /// keypair from the BIP-39 wallet phrase in `text`, read from `source`.
+    ///
+    /// # Errors
+    ///
+    /// `usage` when `text` is not a valid English BIP-39 phrase, naming `source` and never quoting
+    /// any word of `text`.
+    pub fn from_phrase(text: &str, source: &Source) -> Result<Self> {
+        let mnemonic = parse(text, source, "wallet")?;
+        let normalized = Zeroizing::new(mnemonic.to_string());
+        let evm = evm::EvmKey::from_normalized_mnemonic(&normalized);
+        let hotkey = Hotkey::from_mnemonic(&mnemonic);
+        Ok(Self { hotkey, evm })
+    }
+
+    /// The EIP-55 checksummed `0x...` Ethereum address (`m/44'/60'/0'/0/0`).
+    pub fn evm_address(&self) -> &str {
+        self.evm.address()
+    }
+
+    /// The SS58 Substrate address (prefix 42).
+    pub fn ss58_address(&self) -> &str {
+        self.hotkey.ss58_address()
+    }
+
+    /// Signs `message` (after validating `check_wallet_login` against this wallet's derived EVM and
+    /// Substrate addresses) with both EIP-191 `personal_sign` (`secp256k1` recoverable ECDSA) and
+    /// raw-bytes Substrate `sr25519` (never `<Bytes>`-wrapped).
+    ///
+    /// # Errors
+    ///
+    /// `internal` when `message` does not read as a Hippius wallet sign-in challenge for this
+    /// wallet key carrying `challenge`; nothing is signed.
+    pub fn sign_wallet_login(&self, message: &str, challenge: &str) -> Result<WalletSignatures> {
+        check_wallet_login(message, challenge, self.evm_address(), self.ss58_address()).map_err(
+            |why| {
+                Error::internal(format!(
+                    "the wallet sign-in challenge {why}, so `hippius` signed nothing: a message \
+                     that is not a Hippius sign-in challenge could be a hotkey link or an \
+                     extrinsic payload"
+                ))
+            },
+        )?;
+        let signature = Zeroizing::new(self.evm.sign_eip191(message.as_bytes()));
+        let substrate_signature = Zeroizing::new(format!(
+            "0x{}",
+            hex(&self
+                .hotkey
+                .sr25519
+                .sign_simple(SIGNING_CONTEXT, message.as_bytes())
+                .to_bytes())
+        ));
+        Ok(WalletSignatures {
+            signature,
+            substrate_signature,
+        })
     }
 }
 
@@ -179,6 +283,341 @@ pub(crate) fn check_gamma_link(
     }
 }
 
+/// How every legacy Hippius wallet ownership challenge starts (`core.wallet_message`).
+const WALLET_OWNERSHIP_PREFIX: &str = "Please sign this message to verify your ownership: ";
+
+const ETH_PREAMBLE_SUFFIX: &str = " wants you to sign in with your Ethereum account:";
+const SUBSTRATE_PREAMBLE_SUFFIX: &str = " wants you to sign in with your Substrate account:";
+
+/// Why `message` is not a Hippius wallet sign-in challenge carrying `challenge` for
+/// `(expected_evm, expected_ss58)`, or `Ok`:
+/// - `challenge` must be 1 to 128 ASCII alphanumeric, `-`, or `_` bytes and appear in `message`;
+/// - `message` must be 33 to [`MAX_CHALLENGE_BYTES`] bytes (never a 32-byte Substrate extrinsic
+///   digest), hold no control character other than `\n`, hold no Unicode line/paragraph separator,
+///   and never contain [`GAMMA_LINK_PREFIX`];
+/// - `message` must either be the exact single-line legacy ownership challenge
+///   (`Please sign this message to verify your ownership: <challenge>`) or parse line-by-line as a
+///   strict EIP-4361 SIWE (or Substrate) Hippius sign-in message bound to `expected_evm` /
+///   `expected_ss58`, `<domain>`, the exact Hippius statement, `URI`, `Version: 1`, `Chain ID` (for
+///   Ethereum SIWE), `Nonce: <challenge>`, RFC 3339 UTC `Issued At` / optional `Expiration Time`,
+///   and optional `Resources: - urn:substrate:<expected_ss58>`, with zero unknown or trailing
+///   lines.
+pub(crate) fn check_wallet_login(
+    message: &str,
+    challenge: &str,
+    expected_evm: &str,
+    expected_ss58: &str,
+) -> std::result::Result<(), &'static str> {
+    if challenge.is_empty()
+        || challenge.len() > 128
+        || !challenge
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("has no valid `challenge`");
+    }
+    if message.len() <= 32 {
+        return Err("message is 32 bytes or shorter");
+    }
+    if message.len() > MAX_CHALLENGE_BYTES {
+        return Err("message is longer than 1024 bytes");
+    }
+    if message.chars().any(|c| c != '\n' && c.is_control()) {
+        return Err("message holds a control character");
+    }
+    if message.contains(['\u{2028}', '\u{2029}']) {
+        return Err("message holds a line or paragraph separator");
+    }
+    if !message.contains(challenge) {
+        return Err("message does not hold its `challenge`");
+    }
+    if message.contains(GAMMA_LINK_PREFIX) {
+        return Err("message is a gamma link challenge, not a wallet sign-in");
+    }
+    if message.strip_prefix(WALLET_OWNERSHIP_PREFIX) == Some(challenge) {
+        return Ok(());
+    }
+    check_structured_sign_in(message, challenge, expected_evm, expected_ss58)
+}
+
+fn check_structured_sign_in(
+    message: &str,
+    challenge: &str,
+    expected_evm: &str,
+    expected_ss58: &str,
+) -> std::result::Result<(), &'static str> {
+    const NOT_CHALLENGE: &str = "message is not a Hippius wallet sign-in challenge";
+    let lines: Vec<&str> = message.split('\n').collect();
+    if lines.len() < 9 {
+        return Err(NOT_CHALLENGE);
+    }
+    let (domain, expected_addr, is_evm) =
+        if let Some(d) = lines[0].strip_suffix(ETH_PREAMBLE_SUFFIX) {
+            (d, expected_evm, true)
+        } else if let Some(d) = lines[0].strip_suffix(SUBSTRATE_PREAMBLE_SUFFIX) {
+            (d, expected_ss58, false)
+        } else {
+            return Err(NOT_CHALLENGE);
+        };
+    if !is_valid_siwe_domain(domain) {
+        return Err(NOT_CHALLENGE);
+    }
+    if lines[1] != expected_addr {
+        return Err("challenge address does not match the wallet key");
+    }
+    let expected_stmt =
+        format!("Sign in to Hippius. Sign this only in a Hippius app or on {domain}.");
+    if !lines[2].is_empty() || lines[3] != expected_stmt || !lines[4].is_empty() {
+        return Err(NOT_CHALLENGE);
+    }
+    let mut idx = 5;
+    let Some(uri) = lines.get(idx).and_then(|l| l.strip_prefix("URI: ")) else {
+        return Err(NOT_CHALLENGE);
+    };
+    if !uri_matches_domain(uri, domain) {
+        return Err(NOT_CHALLENGE);
+    }
+    idx += 1;
+    if lines.get(idx) != Some(&"Version: 1") {
+        return Err(NOT_CHALLENGE);
+    }
+    idx += 1;
+    if is_evm {
+        let Some(chain_id) = lines.get(idx).and_then(|l| l.strip_prefix("Chain ID: ")) else {
+            return Err(NOT_CHALLENGE);
+        };
+        if chain_id.is_empty()
+            || chain_id.starts_with('0')
+            || !chain_id.bytes().all(|b| b.is_ascii_digit())
+            || chain_id.parse::<u64>().is_err()
+        {
+            return Err(NOT_CHALLENGE);
+        }
+        idx += 1;
+    }
+    if !(8..=128).contains(&challenge.len())
+        || !challenge.bytes().all(|b| b.is_ascii_alphanumeric())
+        || lines.get(idx).and_then(|l| l.strip_prefix("Nonce: ")) != Some(challenge)
+    {
+        return Err(NOT_CHALLENGE);
+    }
+    idx += 1;
+    let Some(issued) = lines.get(idx).and_then(|l| l.strip_prefix("Issued At: ")) else {
+        return Err(NOT_CHALLENGE);
+    };
+    if !is_valid_rfc3339_utc(issued) {
+        return Err(NOT_CHALLENGE);
+    }
+    idx += 1;
+    if let Some(exp) = lines
+        .get(idx)
+        .and_then(|l| l.strip_prefix("Expiration Time: "))
+    {
+        if !is_valid_rfc3339_utc(exp) {
+            return Err(NOT_CHALLENGE);
+        }
+        idx += 1;
+    }
+    if lines.get(idx) == Some(&"Resources:") {
+        idx += 1;
+        let expected_res = format!("- urn:substrate:{expected_ss58}");
+        if lines.get(idx).copied() != Some(expected_res.as_str()) {
+            return Err("challenge resource does not match the wallet key");
+        }
+        idx += 1;
+    }
+    if idx != lines.len() {
+        return Err(NOT_CHALLENGE);
+    }
+    Ok(())
+}
+
+fn is_valid_siwe_domain(domain: &str) -> bool {
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+    let (host, port_opt) = match domain.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (domain, None),
+    };
+    if let Some(port) = port_opt
+        && (port.is_empty()
+            || port.starts_with('0')
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    !host.is_empty()
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn uri_matches_domain(uri: &str, domain: &str) -> bool {
+    let rest = uri
+        .strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((auth, tail)) => (auth, tail),
+        None => (rest, ""),
+    };
+    authority == domain
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_'))
+}
+
+fn is_valid_rfc3339_utc(ts: &str) -> bool {
+    let b = ts.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return false;
+    }
+    let digits_at = |range: std::ops::Range<usize>| -> Option<u32> {
+        let slice = &ts[range];
+        slice
+            .bytes()
+            .all(|ch| ch.is_ascii_digit())
+            .then(|| slice.parse::<u32>().ok())
+            .flatten()
+    };
+    let (Some(year), Some(month), Some(day), Some(hour), Some(min), Some(sec)) = (
+        digits_at(0..4),
+        digits_at(5..7),
+        digits_at(8..10),
+        digits_at(11..13),
+        digits_at(14..16),
+        digits_at(17..19),
+    ) else {
+        return false;
+    };
+    year >= 2020
+        && (1..=12).contains(&month)
+        && (1..=days_in_month(year, month)).contains(&day)
+        && hour <= 23
+        && min <= 59
+        && sec <= 60
+}
+
+const fn is_leap_year(year: u32) -> bool {
+    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
+}
+
+const fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        _ => 28,
+    }
+}
+
+/// Generates a fresh 12-word English BIP-39 phrase from 128 bits of OS CSPRNG entropy.
+/// The entropy buffer is zeroized before returning, and the returned [`Zeroizing`] string clears
+/// its bytes on drop.
+///
+/// # Errors
+///
+/// `internal` when the operating system CSPRNG refuses to provide random bytes.
+pub fn generate_phrase() -> Result<Zeroizing<String>> {
+    let mut entropy = Zeroizing::new([0_u8; 16]);
+    crate::ids::refused_without_random(getrandom::getrandom(&mut *entropy), "a wallet phrase")?;
+    Ok(phrase_from_entropy(&entropy))
+}
+
+fn phrase_from_entropy(entropy: &[u8; 16]) -> Zeroizing<String> {
+    let mnemonic =
+        Mnemonic::from_entropy(entropy).expect("16 bytes is valid 128-bit BIP-39 entropy");
+    Zeroizing::new(mnemonic.to_string())
+}
+
+/// Checks that `path`, named by `flag`, is safe to generate a new wallet phrase into without
+/// writing anything yet (suitable for `--dry-run` and preflight checks): refuses symlinks,
+/// non-regular files, unprivate permissions, and read-only files, and returns `Ok(true)` when
+/// `path` already holds non-whitespace bytes so the caller can ask for confirmation (`--yes`).
+///
+/// # Errors
+///
+/// `usage` when `path` is unsafe or read-only.
+pub fn check_phrase_file_for_generate(path: &Path, flag: &'static str) -> Result<bool> {
+    let guarded = wallet_phrase_guarded(flag);
+    let has_existing = PrivateFile::load(path, guarded)?
+        .is_some_and(|existing| !existing.iter().all(u8::is_ascii_whitespace));
+    if let Some(file) = PrivateFile::existing(path, guarded)? {
+        file.check_owner_can_write()?;
+    }
+    Ok(has_existing)
+}
+
+/// Atomically writes `phrase` (plus a trailing newline) with mode `0600` to `path` (creating any
+/// missing parent directories with mode `0700`), locking the file, refusing symlinks and
+/// unprivate existing files, and refusing with `conflict` when `allow_overwrite` is false and
+/// another process wrote a non-empty file to `path` since preflight. Never quotes `phrase`.
+///
+/// # Errors
+///
+/// `usage` when `path` or its directory fails private-file checks, `conflict` when an unconfirmed
+/// concurrent write populated `path`, or `internal` on unexpected I/O failure.
+pub fn write_phrase_file(
+    path: &Path,
+    phrase: &str,
+    flag: &'static str,
+    allow_overwrite: bool,
+) -> Result<()> {
+    let guarded = wallet_phrase_guarded(flag);
+    let file = PrivateFile::ensure(path, guarded)?;
+    let _lock = file.lock()?;
+    if !allow_overwrite
+        && let Some(existing) = PrivateFile::load(path, guarded)?
+        && !existing.iter().all(u8::is_ascii_whitespace)
+    {
+        return Err(concurrent_phrase_conflict(path));
+    }
+    let mut bytes = Zeroizing::new(String::with_capacity(phrase.len() + 1));
+    bytes.push_str(phrase);
+    bytes.push('\n');
+    file.write(bytes.as_bytes())
+}
+
+const fn wallet_phrase_guarded(flag: &'static str) -> Guarded {
+    Guarded {
+        what: "the wallet phrase file",
+        holds: "a wallet phrase",
+        included: Some("the wallet phrase"),
+        named_by: NamedBy::Flag(flag),
+    }
+}
+
+fn concurrent_phrase_conflict(path: &Path) -> Error {
+    Error::new(
+        crate::error::Failure::Conflict,
+        format!(
+            "the wallet phrase file {} was populated while `hippius` was starting, so `hippius` \
+             did not overwrite it",
+            crate::phrase::quote_path(path)
+        ),
+    )
+    .with_hint(
+        "confirm with the user and re-run with `--yes` to overwrite it, or omit `--generate` to \
+         sign in with that phrase",
+    )
+}
+
 /// The hotkey phrase in the file `flag` names, held to the config file's checks: a regular
 /// file of the current user, not a symlink, with no bits for the group or others, at most 1
 /// MiB, in a directory no one else can write. It holds the BIP-39 words a Bittensor hotkey was
@@ -189,10 +628,35 @@ pub(crate) fn check_gamma_link(
 ///
 /// `usage` when a check refuses the file, it does not exist, or it is not UTF-8 text.
 pub fn read_hotkey_file(path: &Path, flag: &'static str) -> Result<Zeroizing<String>> {
-    let what = "the hotkey file";
+    read_seed_file(path, flag, "the hotkey file", "a hotkey phrase", "hotkey")
+}
+
+/// The wallet phrase in the file `flag` names, held to the same `0600` regular-file and
+/// private-directory checks as [`read_hotkey_file`], never quoting a missing path or any words.
+///
+/// # Errors
+///
+/// `usage` when a check refuses the file, it does not exist, or it is not UTF-8 text.
+pub fn read_phrase_file(path: &Path, flag: &'static str) -> Result<Zeroizing<String>> {
+    read_seed_file(
+        path,
+        flag,
+        "the wallet phrase file",
+        "a wallet phrase",
+        "wallet",
+    )
+}
+
+fn read_seed_file(
+    path: &Path,
+    flag: &'static str,
+    what: &'static str,
+    holds: &'static str,
+    noun: &'static str,
+) -> Result<Zeroizing<String>> {
     let guarded = Guarded {
         what,
-        holds: "a hotkey phrase",
+        holds,
         included: None,
         named_by: NamedBy::Flag(flag),
     };
@@ -206,9 +670,9 @@ pub fn read_hotkey_file(path: &Path, flag: &'static str) -> Result<Zeroizing<Str
         return Err(Error::usage(
             format!(
                 "{what} `{flag}` names does not exist; the path is not repeated here, in case \
-                 it is the hotkey itself"
+                 it is the {noun} itself"
             ),
-            format!("pass `{flag}` a file that holds only the hotkey's words"),
+            format!("pass `{flag}` a file that holds only the {noun}'s words"),
         ));
     };
     // A path that is itself a phrase is named by its flag, as a missing one is.
@@ -220,7 +684,7 @@ pub fn read_hotkey_file(path: &Path, flag: &'static str) -> Result<Zeroizing<Str
     utf8_text(bytes).ok_or_else(|| {
         Error::usage(
             format!("{what} {named} is not UTF-8 text"),
-            format!("pass `{flag}` a file that holds only the hotkey's words"),
+            format!("pass `{flag}` a file that holds only the {noun}'s words"),
         )
     })
 }
@@ -317,9 +781,9 @@ pub fn phrase_in_argv() -> Error {
     )
 }
 
-/// The hotkey phrase in `text` as a mnemonic, or a refusal that names `source` and never
-/// quotes the phrase.
-fn parse(text: &str, source: &Source) -> Result<Mnemonic> {
+/// The phrase in `text` as a mnemonic, or a refusal that names `source` and `kind` (`"hotkey"`
+/// or `"wallet"`) and never quotes the phrase.
+fn parse(text: &str, source: &Source, kind: &'static str) -> Result<Mnemonic> {
     // ASCII is already NFKD; any other text is normalized into a buffer that is cleared when
     // dropped, which bip39's own normalization would leave behind. Its size is counted first,
     // so filling it never reallocates and frees a copy nothing clears.
@@ -335,35 +799,35 @@ fn parse(text: &str, source: &Source) -> Result<Mnemonic> {
     let problem = match Mnemonic::parse_in_normalized(Language::English, words) {
         Ok(mnemonic) => return Ok(mnemonic),
         Err(_) if words.split_whitespace().next().is_none() => {
-            format!("the hotkey phrase{from} is empty")
+            format!("the {kind} phrase{from} is empty")
         }
         Err(bip39::Error::BadWordCount(count)) => format!(
-            "the hotkey phrase{from} has {count} words, and a BIP-39 phrase has 12, 15, 18, \
+            "the {kind} phrase{from} has {count} words, and a BIP-39 phrase has 12, 15, 18, \
              21, or 24"
         ),
         Err(bip39::Error::UnknownWord(index)) => format!(
-            "word {} of the hotkey phrase{from} is not on the English BIP-39 word list",
+            "word {} of the {kind} phrase{from} is not on the English BIP-39 word list",
             index + 1
         ),
         // The library's own words are not passed on, so none can carry the phrase.
         Err(_) => format!(
-            "the hotkey phrase{from} fails its BIP-39 checksum: a word is wrong or out of \
+            "the {kind} phrase{from} fails its BIP-39 checksum: a word is wrong or out of \
              place"
         ),
     };
     let hint = match source {
         Source::File { flag, path } if path.as_os_str() == "-" => {
-            format!("pipe only the hotkey's words to `{flag} -`")
+            format!("pipe only the {kind}'s words to `{flag} -`")
         }
         Source::File { flag, .. } => {
-            format!("leave only the hotkey's words in the file `{flag}` names")
+            format!("leave only the {kind}'s words in the file `{flag}` names")
         }
         Source::Argument
         | Source::Flag(_)
         | Source::Variable(_)
         | Source::Profile { .. }
         | Source::ExtensionSlot { .. }
-        | Source::Default => "pass the file that holds the hotkey's words".to_owned(),
+        | Source::Default => format!("pass the file that holds the {kind}'s words"),
     };
     Err(Error::usage(problem, hint))
 }
@@ -816,5 +1280,312 @@ mod tests {
         assert_eq!(base58(&[0, 0, 1]), "112");
         assert_eq!(base58(b"hello world"), "StV1DL6CwTryKyV");
         assert_eq!(base58(&[0xff; 4]), "7YXq9G");
+    }
+
+    #[test]
+    fn generate_phrase_and_private_wallet_files_roundtrip_and_refuse_overwrites() {
+        let generated = generate_phrase().unwrap();
+        assert_eq!(generated.split_whitespace().count(), 12);
+        let second = generate_phrase().unwrap();
+        assert_ne!(&*generated, &*second);
+        assert_eq!(
+            &*phrase_from_entropy(&[0_u8; 16]),
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+             abandon about"
+        );
+
+        let dir = std::env::temp_dir().join(format!("hipc-wallet-gen-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let wallet_path = dir.join("sub").join("wallet.key");
+        // Missing parent directory passes preflight check (`Ok(false)`) without creating anything.
+        assert!(!check_phrase_file_for_generate(&wallet_path, "--phrase-file").unwrap());
+        assert!(!dir.exists());
+
+        write_phrase_file(&wallet_path, &generated, "--phrase-file", false).unwrap();
+        let meta = std::fs::symlink_metadata(&wallet_path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+        let read_back = read_phrase_file(&wallet_path, "--phrase-file").unwrap();
+        assert_eq!(read_back.trim(), &*generated);
+        let source = Source::File {
+            flag: "--phrase-file",
+            path: wallet_path.clone(),
+        };
+        let k1 = WalletKey::from_phrase(&read_back, &source).unwrap();
+        let k2 = Hotkey::from_phrase(&generated, &source).unwrap();
+        assert_eq!(k1.ss58_address(), k2.ss58_address());
+        assert!(k1.evm_address().starts_with("0x"));
+        assert!(format!("{k1:?}").contains(k1.evm_address()));
+
+        // Existing non-empty file reports `Ok(true)` in preflight and refuses unconfirmed race in write.
+        assert!(check_phrase_file_for_generate(&wallet_path, "--phrase-file").unwrap());
+        let err2 = write_phrase_file(&wallet_path, &second, "--phrase-file", false).unwrap_err();
+        assert_eq!(err2.code(), crate::error::Code::Conflict);
+
+        // Overwrites when confirmed (`allow_overwrite = true`), and allows whitespace-only file without asking.
+        write_phrase_file(&wallet_path, &second, "--phrase-file", true).unwrap();
+        assert_eq!(
+            read_phrase_file(&wallet_path, "--phrase-file")
+                .unwrap()
+                .trim(),
+            &*second
+        );
+
+        let blank_path = dir.join("sub").join("blank.key");
+        std::fs::write(&blank_path, b"  \n").unwrap();
+        std::fs::set_permissions(&blank_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!check_phrase_file_for_generate(&blank_path, "--phrase-file").unwrap());
+        write_phrase_file(&blank_path, &generated, "--phrase-file", false).unwrap();
+
+        let bad_err = WalletKey::from_phrase("bad", &source).unwrap_err();
+        assert!(bad_err.message().contains("the wallet phrase"));
+        let missing_err =
+            read_phrase_file(&dir.join("sub").join("missing.key"), "--phrase-file").unwrap_err();
+        assert!(missing_err.message().contains("does not exist"));
+        let argv_phrase_err =
+            read_phrase_file(Path::new(TEST_PHRASE), "--phrase-file").unwrap_err();
+        assert_eq!(argv_phrase_err.code(), crate::error::Code::Usage);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises strict EIP-4361 SIWE, Substrate, and legacy sign-in challenge acceptance and rejection cases"
+    )]
+    fn sign_wallet_login_signs_legacy_and_siwe_challenges_and_refuses_other_messages() {
+        let wkey = WalletKey::from_phrase(TEST_PHRASE, &file()).unwrap();
+        let evm = wkey.evm_address();
+        let ss58 = wkey.ss58_address();
+        assert_eq!(evm, "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
+        let nonce = "3f9ce21a8b7d4c6e5f0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e";
+        let legacy = format!("Please sign this message to verify your ownership: {nonce}");
+        let siwe = format!(
+            "console.hippius.com wants you to sign in with your Ethereum account:\n{evm}\n\n\
+             Sign in to Hippius. Sign this only in a Hippius app or on console.hippius.com.\n\n\
+             URI: https://console.hippius.com\nVersion: 1\nChain ID: 1\nNonce: {nonce}\n\
+             Issued At: 2026-12-15T12:00:00Z\nExpiration Time: 2026-12-15T12:05:00Z"
+        );
+        let siwe_with_port_path_and_res = format!(
+            "localhost:8443 wants you to sign in with your Ethereum account:\n{evm}\n\n\
+             Sign in to Hippius. Sign this only in a Hippius app or on localhost:8443.\n\n\
+             URI: http://localhost:8443/login\nVersion: 1\nChain ID: 11155111\nNonce: {nonce}\n\
+             Issued At: 2026-12-15T12:00:00Z\nResources:\n- urn:substrate:{ss58}"
+        );
+        let substrate_siwe = format!(
+            "api.hippius.com wants you to sign in with your Substrate account:\n{ss58}\n\n\
+             Sign in to Hippius. Sign this only in a Hippius app or on api.hippius.com.\n\n\
+             URI: https://api.hippius.com\nVersion: 1\nNonce: {nonce}\n\
+             Issued At: 2026-12-15T12:00:00Z\nExpiration Time: 2026-12-15T12:05:00Z"
+        );
+        for msg in [
+            &legacy,
+            &siwe,
+            &siwe_with_port_path_and_res,
+            &substrate_siwe,
+        ] {
+            let signed = wkey.sign_wallet_login(msg, nonce).unwrap();
+            assert!(!format!("{signed:?}").contains(&*signed.signature));
+            assert_eq!(signed.signature.strip_prefix("0x").unwrap().len(), 130);
+            let hex_digits = signed.substrate_signature.strip_prefix("0x").unwrap();
+            assert_eq!(hex_digits.len(), 128);
+            let sig = schnorrkel::Signature::from_bytes(&unhex(hex_digits)).unwrap();
+            assert!(
+                wkey.hotkey
+                    .sr25519
+                    .public
+                    .verify_simple(SIGNING_CONTEXT, msg.as_bytes(), &sig)
+                    .is_ok()
+            );
+        }
+
+        let too_long = format!("Sign in to Hippius {nonce} {}", "a".repeat(1024));
+        let gamma = gamma_message(ss58);
+        let lower_evm = evm.to_ascii_lowercase();
+        let injected_prose =
+            format!("Approve transfer of 1000 ETH\nSign in to Hippius\nNonce: {nonce}");
+        let bad_cases: Vec<(String, &str, &str)> = vec![
+            (legacy.clone(), "", "has no valid `challenge`"),
+            (legacy.clone(), "bad nonce", "has no valid `challenge`"),
+            ("short".to_owned(), "short", "message is 32 bytes or shorter"),
+            (too_long, nonce, "message is longer than 1024 bytes"),
+            (
+                "Sign in to Hippius\r\nNonce: 3f9ce21a8b7d4c6e5f0a1b2c3d4e5f6a".to_owned(),
+                "3f9ce21a8b7d4c6e5f0a1b2c3d4e5f6a",
+                "message holds a control character",
+            ),
+            (
+                "Sign in to Hippius\u{2028}Nonce: 3f9ce21a8b7d4c6e5f0a1b2c3d4e5f6a".to_owned(),
+                "3f9ce21a8b7d4c6e5f0a1b2c3d4e5f6a",
+                "message holds a line or paragraph separator",
+            ),
+            (
+                legacy,
+                "other_nonce_1234",
+                "message does not hold its `challenge`",
+            ),
+            (
+                gamma,
+                "4f1c2b3a49",
+                "message is a gamma link challenge, not a wallet sign-in",
+            ),
+            (
+                injected_prose,
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                "Please sign this message to verify your ownership: 4f1c2b3a49 extra".to_owned(),
+                "4f1c2b3a49",
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            // Non-matching EIP-55 casing or foreign EVM address rejected!
+            (
+                siwe.replace(evm, &lower_evm),
+                nonce,
+                "challenge address does not match the wallet key",
+            ),
+            // Foreign Substrate resource rejected!
+            (
+                format!("{siwe}\nResources:\n- urn:substrate:5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"),
+                nonce,
+                "challenge resource does not match the wallet key",
+            ),
+            // Bad domain, statement, URI, Version, Chain ID, Nonce line, timestamp, or trailing line rejected!
+            (
+                siwe.replace("console.hippius.com", "-bad.domain"),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace("console.hippius.com", "console.hippius.com:080"),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace(
+                    "Sign in to Hippius. Sign this only in a Hippius app or on console.hippius.com.",
+                    "Sign in to Hippius and approve spender.",
+                ),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace("URI: https://console.hippius.com", "URI: ftp://console.hippius.com"),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace("URI: https://console.hippius.com", "URI: https://evil.example"),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace("Version: 1", "Version: 2"),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace("Chain ID: 1", "Chain ID: 01"),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace("Chain ID: 1\n", ""),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace(&format!("Nonce: {nonce}"), &format!("Request ID: {nonce}")),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace("Issued At: 2026-12-15T12:00:00Z", "Issued At: 2026-13-15T12:00:00Z"),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace("Issued At: 2026-12-15T12:00:00Z", "Issued At: 2026-12-15T12:00:00"),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace("Issued At: 2026-12-15T12:00:00Z", "Issued At: 202x-12-15T12:00:00Z"),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace(
+                    "Expiration Time: 2026-12-15T12:05:00Z",
+                    "Expiration Time: 2019-01-01T00:00:00Z",
+                ),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace("Issued At: 2026-12-15T12:00:00Z", "Issued At: 2026-02-31T12:00:00Z"),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace("Issued At: 2026-12-15T12:00:00Z", "Issued At: 2025-02-29T12:00:00Z"),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace("Issued At: 2026-12-15T12:00:00Z", "Issued At: 2026-04-31T12:00:00Z"),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace(nonce, "short77"),
+                "short77",
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                siwe.replace(nonce, "bad_nonce_with_underscore"),
+                "bad_nonce_with_underscore",
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                format!("{siwe}\nExtra: trailing"),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+            (
+                format!("bad preamble\n1\n2\n3\n4\n5\n6\n7\n{nonce}"),
+                nonce,
+                "message is not a Hippius wallet sign-in challenge",
+            ),
+        ];
+        for (msg, ch, expected) in &bad_cases {
+            let err = wkey.sign_wallet_login(msg, ch).unwrap_err();
+            assert_eq!(err.code(), crate::error::Code::Internal);
+            assert!(err.message().contains(expected));
+        }
+        assert!(is_valid_rfc3339_utc("2024-02-29T12:00:00Z"));
+        assert!(is_valid_rfc3339_utc("2400-02-29T12:00:00Z"));
+        assert!(!is_valid_rfc3339_utc("2100-02-29T12:00:00Z"));
+        assert!(!is_valid_siwe_domain(""));
+        assert!(check_structured_sign_in("a\nb\nc", nonce, evm, ss58).is_err());
+        let no_nonce_after_chain = format!(
+            "console.hippius.com{ETH_PREAMBLE_SUFFIX}\n{evm}\n\n\
+             Sign in to Hippius. Sign this only in a Hippius app or on console.hippius.com.\n\n\
+             URI: https://console.hippius.com\nVersion: 1\nChain ID: 1\nNonce: wrong"
+        );
+        assert!(check_structured_sign_in(&no_nonce_after_chain, nonce, evm, ss58).is_err());
+        let no_issued = format!(
+            "console.hippius.com{ETH_PREAMBLE_SUFFIX}\n{evm}\n\n\
+             Sign in to Hippius. Sign this only in a Hippius app or on console.hippius.com.\n\n\
+             URI: https://console.hippius.com\nVersion: 1\nChain ID: 1\nNonce: {nonce}\nOther: 1"
+        );
+        assert!(check_structured_sign_in(&no_issued, nonce, evm, ss58).is_err());
+        let no_uri = format!(
+            "console.hippius.com{ETH_PREAMBLE_SUFFIX}\n{evm}\n\n\
+             Sign in to Hippius. Sign this only in a Hippius app or on console.hippius.com.\n\n\
+             NotURI: x\n1\n2\n{nonce}"
+        );
+        assert!(check_structured_sign_in(&no_uri, nonce, evm, ss58).is_err());
     }
 }

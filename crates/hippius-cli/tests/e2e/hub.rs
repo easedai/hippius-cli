@@ -781,19 +781,50 @@ fn namespace_get_passes_a_non_object_through() {
 }
 
 #[test]
-fn namespace_create_needs_reveal_then_yes_and_sends_nothing_without_them() {
+fn namespace_create_works_without_reveal_redacting_legacy_secret_and_needs_yes() {
     let server = Server::start(vec![]);
-    let error = Hippius::against(&Home::new(), &server)
-        .run(&["hub", "namespace", "create", "acme", "--yes"])
-        .fails(2, "reveal_required");
-    assert!(error["hint"].as_str().unwrap().contains("--reveal"));
     Hippius::against(&Home::new(), &server)
         .run(&["hub", "namespace", "create", "acme"])
-        .fails(2, "reveal_required");
+        .fails(2, "confirmation_required");
     Hippius::against(&Home::new(), &server)
         .run(&["hub", "namespace", "create", "acme", "--reveal"])
         .fails(2, "confirmation_required");
     assert!(server.requests().is_empty());
+
+    let ok_srv = Server::start(vec![route_of(
+        &hub::NAMESPACE_CREATE,
+        [],
+        Reply::json(
+            201,
+            r#"{"namespace":"acme","robot_name":"robot$acme+push","robot_secret":"s3cr3t-robot"}"#,
+        ),
+    )]);
+    let run = Hippius::against(&Home::new(), &ok_srv).run(&[
+        "--output",
+        "text",
+        "hub",
+        "namespace",
+        "create",
+        "acme",
+        "--yes",
+    ]);
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    assert!(!run.stdout().contains("s3cr3t-robot"), "{}", run.stdout());
+    assert!(!run.stderr().contains("s3cr3t-robot"), "{}", run.stderr());
+    assert!(run.stderr().contains("hub keys create"), "{}", run.stderr());
+
+    let unsafe_srv = Server::start(vec![route_of(
+        &hub::NAMESPACE_CREATE,
+        [],
+        Reply::json(
+            201,
+            r#"{"namespace":"acme","hint":"docker login registry.hippius.com -u r -p s3cr3t-robot"}"#,
+        ),
+    )]);
+    let err = Hippius::against(&Home::new(), &unsafe_srv)
+        .run(&["hub", "namespace", "create", "acme", "--yes"])
+        .fails(1, "internal");
+    assert_eq!(err["side_effects"], "partial");
 }
 
 #[test]
@@ -986,9 +1017,28 @@ fn namespace_create_402_hints_at_the_balance_gate_and_409_is_conflict() {
     // The server sets the minimum, so the hint names the balance read, not an amount.
     assert_eq!(
         error["hint"],
-        "a namespace needs a balance even on the Free plan, at a minimum the server sets: run \
-         `hippius billing balance` to see yours, top it up with `hippius billing top-up`, then run \
-         the command again"
+        "activate the account with a `$1` deposit via x402 USDC, Gamma, TAO, or hAlpha (`$5` \
+         minimum by card): run `hippius billing top-up --method x402 --amount 1 --yes` or \
+         `hippius billing free-tier`, then run the command again"
+    );
+    // Structured `active_account_required` and `public_exposure_locked` hints from `client.rs`
+    // are preserved unchanged.
+    let active_srv = Server::start(vec![route_of(
+        &hub::NAMESPACE_CREATE,
+        [],
+        Reply::json(
+            402,
+            r#"{"code":"active_account_required","how_to_activate":{"min_usd":1,"card_min_usd":5}}"#,
+        ),
+    )]);
+    let active_err = Hippius::against(&Home::new(), &active_srv)
+        .run(&args)
+        .fails(1, "payment_required");
+    assert!(
+        active_err["hint"]
+            .as_str()
+            .unwrap()
+            .contains("https://docs.hippius.com/llms.txt")
     );
     let limit = Server::start(vec![route_of(
         &hub::NAMESPACE_CREATE,

@@ -1039,6 +1039,9 @@ scenario_first_run() {
   step error err:auth "Check the login before logging in" \
     "a fresh install has no token; hippius says so and names the login command" \
     -- hippius --json auth status
+  step dry-run ok "Preview headless wallet sign-in" \
+    "see the two challenge-response requests; no wallet key or config is written" \
+    -- hippius --output text auth wallet --generate --phrase-file "$H/wallet.key" --dry-run
   login
   step read net "Check the login" "confirm the token works and see whose it is" \
     -- hippius --output text auth status
@@ -1089,6 +1092,15 @@ scenario_account_billing() {
     --name hippius-manual --dry-run
   step read net "Read the balance" "see the credits left and the runway" \
     -- hippius --output text billing balance
+  step read net "Read the free-tier allowances" \
+    "see the active tier, monthly free allowances, and public exposure gate" \
+    -- hippius --output text billing free-tier
+  step read net "Read the Pro plan status" "see whether the Hippius Pro plan is active" \
+    -- hippius --output text billing pro status
+  step dry-run ok "Preview subscribing to Pro" "see the request; it charges monthly" \
+    -- hippius --output text billing pro subscribe --dry-run
+  step dry-run ok "Preview cancelling Pro" "see the request; nothing is cancelled" \
+    -- hippius --output text billing pro cancel --dry-run
   step read net "Read the legacy Stripe plan" "see the old top-up plan, if there is one" \
     -- hippius --output text billing stripe
   step read net "List the subscriptions" "see every paid plan in one place" \
@@ -1130,7 +1142,9 @@ scenario_account_billing() {
     "see the request; it starts a Stripe checkout that a person completes" \
     -- hippius --output text billing auto-reload card-setup --dry-run
   step dry-run ok "Preview a top-up" "see the checkout request a top-up sends; it spends money" \
-    -- hippius --output text billing top-up --amount 10 --method card --dry-run
+    -- hippius --output text billing top-up --amount 5 --method card --dry-run
+  step dry-run ok "Preview an x402 USDC top-up" "see the x402 challenge request" \
+    -- hippius --output text billing top-up --amount 1 --method x402 --dry-run
   step read net "Read the hAlpha quote" "see the hAlpha price and what a hAlpha top-up would buy" \
     -- hippius --output text billing native-quote
   step dry-run ok "Preview a hAlpha top-up" \

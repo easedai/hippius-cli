@@ -956,7 +956,9 @@ impl Hippius {
         // The browser sign-in: `--web`, or a flag only that sign-in takes.
         let browser = ["--web", "--no-browser", "--scopes", "--label", "--name"];
         let signs_in = browser.iter().any(|flag| args.contains(flag));
-        let auth_mode = if args.contains(&"auth") && args.contains(&"login") && signs_in {
+        let auth_mode = if args.contains(&"auth")
+            && ((args.contains(&"login") && signs_in) || args.contains(&"wallet"))
+        {
             AuthMode::Unauthenticated
         } else if args.contains(&"auth") && args.contains(&"logout") {
             AuthMode::StoredProfileOnly

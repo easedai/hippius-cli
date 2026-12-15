@@ -4,7 +4,7 @@ Typed, zero-dependency Python client for Hippius Confidential Sandboxes, wrappin
 
 ## Prerequisites
 
-Install the `hippius` CLI binary, from the first release after `0.28.0` on (`0.28.0` and earlier installed `hipc`), from PyPI, Homebrew, or the signed installer:
+Install the `hippius` CLI binary (`0.29.0` or newer; `0.28.0` and earlier installed `hipc`), from PyPI, Homebrew, or the signed installer:
 
 ```sh
 pip install --upgrade hippius

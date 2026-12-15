@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::common::{
     ACCOUNTS, Hippius, Home, ME, MEMBER, Recorded, Reply, Server, TOKEN, draft, no_server, route,
-    route_of, status_routes,
+    route_each, route_of, status_routes,
 };
 
 fn mode(path: &std::path::Path) -> u32 {
@@ -1242,6 +1242,323 @@ fn the_token_is_checked_after_argv_reveal_and_dry_run_and_before_the_question() 
             .fails(2, "account_scope_unsupported");
     }
     assert!(server.requests().is_empty());
+}
+
+#[test]
+fn wallet_login_generates_0600_phrase_signs_sr25519_challenge_and_never_leaks_secrets() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use serde_json::json;
+
+    let nonce = "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b";
+    let issued_tok = "hipc_wallet_tok_secret_998877665544";
+    let msg = format!("Please sign this message to verify your ownership: {nonce}");
+    let ch_body = json!({"challenge": nonce, "message": msg, "expires_in": 300}).to_string();
+    let vf_body =
+        json!({"token": issued_tok, "user_id": 7279, "username": "user_wallet", "is_new": true})
+            .to_string();
+    let server = Server::start(vec![
+        route("POST", "/api/auth/mnemonic/", Reply::json(200, &ch_body)),
+        route("POST", "/api/auth/verify/", Reply::json(200, &vf_body)),
+    ]);
+    let home = Home::new();
+    let wallet_path = home.path().join(".config/hippius/wallet.key");
+    let token_out = home.path().join("issued.token");
+    let (wallet_str, token_str) = (wallet_path.to_str().unwrap(), token_out.to_str().unwrap());
+
+    let dry = Hippius::tokenless(&home, &server)
+        .run(&[
+            "auth",
+            "wallet",
+            "--generate",
+            "--phrase-file",
+            wallet_str,
+            "--token-file",
+            token_str,
+            "--dry-run",
+        ])
+        .ok();
+    assert_eq!(dry["generated"], true);
+    assert_eq!(dry["token_file"], token_str);
+    assert!(!wallet_path.exists() && !token_out.exists());
+
+    let run = Hippius::tokenless(&home, &server).run(&[
+        "--output",
+        "text",
+        "auth",
+        "wallet",
+        "--generate",
+        "--phrase-file",
+        wallet_str,
+        "--token-file",
+        token_str,
+        "--yes",
+    ]);
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    assert!(run.stderr().contains("billing free-tier"));
+    let saved_phrase = std::fs::read_to_string(&wallet_path).unwrap();
+    assert_eq!(saved_phrase.split_whitespace().count(), 12);
+    for p in [&wallet_path, &token_out] {
+        assert_eq!(
+            std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&token_out).unwrap(), issued_tok);
+    let combined = format!("{}\n{}", run.stdout(), run.stderr());
+    assert!(!combined.contains(issued_tok) && !combined.contains(saved_phrase.trim()));
+
+    let reqs = server.requests();
+    let derived =
+        hippius::WalletKey::from_phrase(&saved_phrase, &hippius::Source::Default).unwrap();
+    assert_eq!(reqs[0].json()["address"], derived.evm_address());
+    assert_eq!(reqs[0].json()["substrate_address"], derived.ss58_address());
+    assert_eq!(reqs[1].json()["address"], derived.evm_address());
+    assert_eq!(reqs[1].json()["challenge"], nonce);
+    assert_eq!(reqs[1].json()["signature"].as_str().unwrap().len(), 132);
+    assert_eq!(
+        reqs[1].json()["substrate_signature"]
+            .as_str()
+            .unwrap()
+            .len(),
+        130
+    );
+
+    Hippius::tokenless(&home, &server)
+        .run(&[
+            "auth",
+            "wallet",
+            "--generate",
+            "--phrase-file",
+            "-",
+            "--yes",
+        ])
+        .fails(2, "usage");
+    Hippius::tokenless(&home, &server)
+        .run(&[
+            "auth",
+            "wallet",
+            "--generate",
+            "--force",
+            "--phrase-file",
+            wallet_str,
+        ])
+        .fails(2, "usage");
+}
+
+#[test]
+fn wallet_login_overwrite_confirmation_token_redaction_and_side_effects() {
+    use serde_json::json;
+
+    // 1. Default origin + fresh profile + existing non-empty `--phrase-file` requires `--yes`
+    // (confirm_phrase_overwrite) without sending any network request or touching the file.
+    let fresh_home = Home::new();
+    let seed0 = crate::common::SEED_PHRASES[0];
+    let existing = fresh_home.file("keep.key", format!("{seed0}\n").as_bytes());
+    let existing_str = existing.to_str().unwrap();
+    let gen_args = [
+        "auth",
+        "wallet",
+        "--generate",
+        "--phrase-file",
+        existing_str,
+    ];
+    let confirm_err = Hippius::without_api_url(&fresh_home)
+        .run(&gen_args)
+        .fails(2, "confirmation_required");
+    assert!(
+        confirm_err["message"]
+            .as_str()
+            .unwrap()
+            .contains("overwrite the existing wallet phrase")
+    );
+    assert_eq!(confirm_err["side_effects"], "none");
+    assert_eq!(std::fs::read_to_string(&existing).unwrap().trim(), seed0);
+
+    // 2. With `--yes`, `--generate` overwrites `--phrase-file` and immediately marks written.
+    let fail_srv = Server::start(vec![route(
+        "POST",
+        "/api/auth/mnemonic/",
+        Reply::json(503, r#"{"detail":"temporarily unavailable"}"#),
+    )]);
+    let gen_yes = [
+        "auth",
+        "wallet",
+        "--generate",
+        "--phrase-file",
+        existing_str,
+        "--yes",
+    ];
+    let partial_err = Hippius::tokenless(&fresh_home, &fail_srv)
+        .run(&gen_yes)
+        .fails(1, "unavailable");
+    assert_eq!(partial_err["side_effects"], "partial");
+    assert_eq!(partial_err["retryable"], false);
+    let overwritten = std::fs::read_to_string(&existing).unwrap();
+    assert_ne!(overwritten.trim(), seed0);
+    assert_eq!(overwritten.split_whitespace().count(), 12);
+
+    // 3. Verify response refusals & errors never leak `"token"` in stderr or `error.details`.
+    let nonce = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let msg = format!("Please sign this message to verify your ownership: {nonce}");
+    let ch = Reply::json(
+        200,
+        &json!({"challenge": nonce, "message": msg}).to_string(),
+    );
+    let leak_srv = Server::start(vec![
+        route_each(
+            "POST",
+            "/api/auth/mnemonic/",
+            vec![ch.clone(), ch.clone(), ch.clone(), ch],
+        ),
+        route_each(
+            "POST",
+            "/api/auth/verify/",
+            vec![
+                Reply::json(
+                    200,
+                    r#"{"token":"secret-tok-123","substrate_address":"5GmS1wtCfR4tK5SSgnZbVT4kYw5W8NmxmijcsxCQE6oLW6A8"}"#,
+                ),
+                Reply::json(200, r#"{"token":"secret tok 456"}"#),
+                Reply::json(200, r#"{"token":""}"#),
+                Reply::json(
+                    401,
+                    r#"{"detail":"secret-err-tok-789","token":"secret-err-tok-789","items":[{"token":"nested-tok-321"}]}"#,
+                ),
+            ],
+        ),
+    ]);
+    for expected_code in ["internal", "internal", "internal", "auth"] {
+        let run = Hippius::tokenless(&fresh_home, &leak_srv).run(&[
+            "auth",
+            "wallet",
+            "--phrase-file",
+            existing_str,
+            "--yes",
+        ]);
+        let err = run.fails(1, expected_code);
+        for leaked in [
+            "secret-tok-123",
+            "secret tok 456",
+            "secret-err-tok-789",
+            "nested-tok-321",
+        ] {
+            assert!(!run.stderr().contains(leaked), "{}", run.stderr());
+            assert!(!err.to_string().contains(leaked), "{err}");
+        }
+        assert!(err["details"].get("token").is_none(), "{err}");
+        if expected_code == "internal" {
+            assert_eq!(err["side_effects"], "partial");
+        } else {
+            assert_eq!(err["side_effects"], "none");
+        }
+    }
+}
+
+#[test]
+fn wallet_login_covers_existing_file_stdin_env_warning_and_server_error_branches() {
+    use serde_json::json;
+
+    let nonce = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+    let phrase_text = crate::common::SEED_PHRASES[0];
+    let key = hippius::WalletKey::from_phrase(phrase_text, &hippius::Source::Default).unwrap();
+    let evm = key.evm_address().to_owned();
+    let ss58 = key.ss58_address().to_owned();
+    let ch_reply = || {
+        let msg = format!("Please sign this message to verify your ownership: {nonce}");
+        Reply::json(
+            200,
+            &json!({"challenge": nonce, "message": msg}).to_string(),
+        )
+    };
+    let ok_verify = json!({
+        "token": "tok_wallet_second_887766",
+        "user_id": 88,
+        "username": "user_stdin",
+        "substrate_address": ss58,
+        "is_new": false,
+    })
+    .to_string();
+    let wrong_ss58 = json!({
+        "token": "tok_ok",
+        "substrate_address": "5GmS1wtCfR4tK5SSgnZbVT4kYw5W8NmxmijcsxCQE6oLW6A8",
+    })
+    .to_string();
+
+    let server = Server::start(vec![
+        route_each(
+            "POST",
+            "/api/auth/mnemonic/",
+            vec![
+                ch_reply(),
+                Reply::json(200, "{}"),
+                ch_reply(),
+                ch_reply(),
+                ch_reply(),
+                ch_reply(),
+            ],
+        ),
+        route_each(
+            "POST",
+            "/api/auth/verify/",
+            vec![
+                Reply::json(200, &ok_verify),
+                Reply::json(200, &wrong_ss58),
+                Reply::json(200, "{}"),
+                Reply::json(200, r#"{"token":"bad token"}"#),
+                Reply::json(200, r#"{"token":"tok_race_ok"}"#),
+            ],
+        ),
+    ]);
+
+    let home = Home::new();
+    let phrase_file = home.file("existing.key", format!("{phrase_text}\n").as_bytes());
+    let phrase_str = phrase_file.to_str().unwrap();
+
+    let dry_stdin = Hippius::against(&home, &server)
+        .stdin(phrase_text.as_bytes())
+        .run(&["auth", "wallet", "--phrase-file", "-", "--dry-run"])
+        .ok();
+    assert_eq!(dry_stdin["phrase_file"], serde_json::Value::Null);
+    Hippius::tokenless(&home, &server)
+        .run(&["auth", "wallet", "--phrase-file", phrase_str])
+        .fails(2, "confirmation_required");
+
+    let doc = Hippius::against(&home, &server)
+        .with_env_token(server.url(), "env_override_tok_123")
+        .stdin(phrase_text.as_bytes())
+        .run(&["auth", "wallet", "--phrase-file", "-", "--yes"])
+        .ok();
+    assert_eq!(doc["evm_address"], evm);
+    assert_eq!(doc["ss58_address"], ss58);
+    assert_eq!(doc["stored"], true);
+
+    for _ in 0..4 {
+        Hippius::tokenless(&home, &server)
+            .run(&["auth", "wallet", "--phrase-file", phrase_str, "--yes"])
+            .fails(1, "internal");
+    }
+
+    if !rustix::process::geteuid().is_root() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ro_dir = home.path().join("ro_tok_dir");
+        std::fs::create_dir(&ro_dir).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let ro_tok = ro_dir.join("out.tok");
+        let err = Hippius::tokenless(&home, &server)
+            .run(&[
+                "auth",
+                "wallet",
+                "--phrase-file",
+                phrase_str,
+                "--token-file",
+                ro_tok.to_str().unwrap(),
+                "--yes",
+            ])
+            .fails(1, "internal");
+        assert_eq!(err["side_effects"], "partial");
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }
 
 #[test]

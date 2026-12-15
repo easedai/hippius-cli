@@ -147,6 +147,7 @@ scenario first-run: install, read the version and help, log in, check, log out
   [local] hippius --output text version
   [local] hippius --output text --help
   [error] hippius --json auth status
+  [dry-run] hippius --output text auth wallet --generate --phrase-file ~/wallet.key --dry-run
   [local] hippius --output text auth login --token-file - < (the token, on stdin)
   [read] hippius --output text auth status
   [local] hippius --output text auth tokens list
@@ -180,6 +181,10 @@ scenario account-billing: read the account, its members, the balance and the bil
   [dry-run] hippius --output text account referrals create --name hippius-manual --dry-run
   [dry-run] hippius --output text account referrals update <referral> --name hippius-manual --dry-run
   [read] hippius --output text billing balance
+  [read] hippius --output text billing free-tier
+  [read] hippius --output text billing pro status
+  [dry-run] hippius --output text billing pro subscribe --dry-run
+  [dry-run] hippius --output text billing pro cancel --dry-run
   [read] hippius --output text billing stripe
   [read] hippius --output text billing subscriptions
   [read] hippius --json billing transactions list --limit 5
@@ -195,7 +200,8 @@ scenario account-billing: read the account, its members, the balance and the bil
   [read] hippius --output text billing auto-reload history --limit 5
   [dry-run] hippius --output text billing auto-reload update --enabled false --dry-run
   [dry-run] hippius --output text billing auto-reload card-setup --dry-run
-  [dry-run] hippius --output text billing top-up --amount 10 --method card --dry-run
+  [dry-run] hippius --output text billing top-up --amount 5 --method card --dry-run
+  [dry-run] hippius --output text billing top-up --amount 1 --method x402 --dry-run
   [read] hippius --output text billing native-quote
   [dry-run] hippius --output text billing top-up --method halpha --alpha 1 --dry-run
   [local] hippius --output text auth logout --local-only --yes
