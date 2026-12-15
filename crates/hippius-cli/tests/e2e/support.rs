@@ -624,6 +624,7 @@ fn a_ticket_text_that_holds_a_token_is_usage_and_sends_nothing() {
         "GET /?t=tok%5Fpadded%5f0123456789".to_owned(),
         r"tok\u005fpadded\u005F0123456789".to_owned(),
         "tok%5Fpadded%5F01234\n56789".to_owned(),
+        "tok%5\nFpadded%5F0123456789".to_owned(),
     ];
     for text in &texts {
         let file = body_file(&home, text);
@@ -734,6 +735,8 @@ fn a_ticket_text_with_a_split_token_or_an_access_key_is_refused() {
     }
     for text in [
         format!("my key is {}", crate::common::SEED_PHRASES[0]),
+        words.join("%2C"),
+        words.join(r"\n"),
         numbered,
         words.join(", "),
         words.join("\n").to_uppercase(),

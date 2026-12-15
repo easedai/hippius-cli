@@ -358,7 +358,10 @@ fn secret_finder<'a>(
             text.chars()
                 .filter(|c| !c.is_whitespace() && !hippius::INVISIBLE_JOINS.contains(c)),
         );
-        if holds_token(text) || holds_token(&joined) {
+        // A line may be wrapped inside an escape, which is whole only once joined.
+        let in_joined =
+            || holds_token(&joined) || unescaped(&joined).is_some_and(|plain| holds_token(&plain));
+        if holds_token(text) || in_joined() {
             Some(Secret::Token)
         } else if hippius::holds_checked_phrase(text) {
             Some(Secret::AccessKey)
@@ -372,9 +375,9 @@ fn secret_finder<'a>(
     })
 }
 
-/// `text` with each `%XX` and `\uXXXX` escape of an ASCII character decoded, in one pass, or
-/// `None` when it holds none. Both a token and an access key are ASCII, so any other escape is
-/// left as written.
+/// `text` with each `%XX` and `\uXXXX` escape of an ASCII character decoded, and the `\n`, `\r`,
+/// and `\t` of a JSON string read as a space, in one pass, or `None` when it holds none. Both a
+/// token and an access key are ASCII, so any other escape is left as written.
 fn unescaped(text: &str) -> Option<Zeroizing<String>> {
     // An escape is longer than the character it stands for, so this never grows and leaves a
     // copy behind; cleared when dropped.
@@ -397,9 +400,15 @@ fn unescaped(text: &str) -> Option<Zeroizing<String>> {
     decoded.then_some(plain)
 }
 
-/// The ASCII character whose `%XX` or `\uXXXX` escape `text` starts with, and the length of the
-/// escape.
+/// The ASCII character whose `%XX` or `\uXXXX` escape `text` starts with, or a space for `\n`,
+/// `\r`, or `\t`, and the length of the escape.
 fn ascii_escape(text: &str) -> Option<(char, usize)> {
+    if ["\\n", "\\r", "\\t"]
+        .iter()
+        .any(|space| text.starts_with(space))
+    {
+        return Some((' ', 2));
+    }
     let (digits, length) = match text.strip_prefix("\\u") {
         Some(after) => (after.get(..4)?, 6),
         None => (text.strip_prefix('%')?.get(..2)?, 3),
@@ -514,11 +523,12 @@ mod tests {
             (r"tok\u005Fa\u005fb", "tok_a_b"),
             ("%255F", "%5F"),
             (r"é%41\é%\u0042", r"éA\é%B"),
+            (r"one\ntwo\r\tthree", "one two  three"),
         ] {
             assert_eq!(unescaped(text).unwrap().as_str(), plain, "{text}");
         }
         for text in [
-            "", "plain", "100%", "%5", "%+5", "%C3%A9", r"\u00e9", r"\u00", r"\n",
+            "", "plain", "100%", "%5", "%+5", "%C3%A9", r"\u00e9", r"\u00", r"\x",
         ] {
             assert!(unescaped(text).is_none(), "{text}");
         }
