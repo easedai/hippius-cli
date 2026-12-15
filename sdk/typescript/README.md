@@ -1,6 +1,6 @@
 # @hippius/sandbox (Official TypeScript SDK)
 
-Typed, zero-dependency TypeScript/Node.js client for Hippius Confidential Sandboxes, wrapping the `hipc` binary so every command, background job, file transfer, and execution receipt automatically verifies the sandbox's AMD SEV-SNP hardware attestation chain (`ARK -> ASK -> VCEK -> report`) and communicates end-to-end encrypted over pinned TLS 1.3 Ed25519 RA-TLS mTLS.
+Typed, zero-dependency TypeScript/Node.js client for Hippius Confidential Sandboxes, wrapping the `hipc` binary so every command, background job, and file transfer automatically verifies the sandbox's AMD SEV-SNP hardware attestation chain (`ARK -> ASK -> VCEK -> report`) and communicates end-to-end encrypted over pinned TLS 1.3 Ed25519 RA-TLS mTLS. An execution receipt is the sandbox owner's signed statement of a command and its result.
 
 ## Prerequisites
 
@@ -13,6 +13,8 @@ brew trust thenervelab/tap && brew install thenervelab/tap/hipc
 # or with the signed release installer:
 curl -q --proto '=https' --tlsv1.2 -fsSL https://github.com/thenervelab/hippius-cli/releases/latest/download/install.sh | sh
 ```
+
+Passing `env` needs a `hipc` newer than 0.28.0: the values go to it in a private `--env-file` in the temporary directory, removed when it ends, never on its command line. A process that is killed outright can leave that file, readable by your user only.
 
 > **Warning:** Do **not** run `pip install hipc` — `hipc` on PyPI is an unrelated third-party package, not Hippius.
 
@@ -28,7 +30,10 @@ try {
   });
   console.log(res.stdout); // "42\n"
 
-  const verdict = await Sandbox.verifyReceipt("receipt.json");
+  // Whoever verifies a receipt names the owner it must come from.
+  const verdict = await Sandbox.verifyReceipt("receipt.json", {
+    expectedOwnerPk: String(sbx.data.owner_ed25519_pk),
+  });
   console.log(verdict.verified); // true
 
   const job = await sbx.execDetach(["node", "-e", "setInterval(() => {}, 1000)"]);

@@ -80,6 +80,14 @@ export function compareSemver(a, b) {
 }
 
 /**
+ * Whether an install switch is on: any value but empty, `0`, `false`, `no`, and `off`, as in
+ * `scripts/install.sh`.
+ */
+export function isTurnedOn(value) {
+  return !/^(|0|false|no|off)$/i.test(value ?? "");
+}
+
+/**
  * Map `(process.platform, process.arch)` to a `hipc` release target triple.
  * @param {string} platform
  * @param {string} arch
@@ -434,7 +442,8 @@ export async function bootstrapHipc(opts = {}) {
     await downloadHttps(`${baseUrl}/SHA256SUMS`, sumsPath, { maxBytes: MAX_METADATA_BYTES });
     await downloadHttps(`${baseUrl}/${tarballName}`, tarballPath, { maxBytes: MAX_TARBALL_BYTES });
 
-    const requireCosign = env.HIPC_INSTALL_REQUIRE_COSIGN === "1";
+    const requireCosign =
+      isTurnedOn(env.HIPC_INSTALL_REQUIRE_COSIGN) || isTurnedOn(env.HIPC_INSTALL_REQUIRE_SIGNATURE);
     const skipSignature = env.HIPC_INSTALL_SKIP_SIGNATURE === "1";
     if (requireCosign && skipSignature) {
       throw new Error(

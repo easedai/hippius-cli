@@ -433,6 +433,96 @@ mod tests {
         (resp, recorded)
     }
 
+    /// `hippius_cli_run` keeps the `--env` values of a sandbox command out of the child's argv:
+    /// they reach it in a private file that is gone once the child has ended.
+    #[test]
+    fn cli_run_gives_the_child_its_env_values_in_a_private_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut read = Vec::new();
+        let mut runner = |argv: &[OsString]| -> io::Result<RunOutput> {
+            let argv: Vec<&str> = argv.iter().map(|word| word.to_str().unwrap()).collect();
+            let file = argv
+                .iter()
+                .find_map(|word| word.strip_prefix("--env-file="))
+                .expect("the child gets an --env-file");
+            let mode = std::fs::metadata(file).unwrap().permissions().mode();
+            let text = std::fs::read_to_string(file).unwrap();
+            read.push((argv.join(" "), file.to_owned(), mode & 0o777, text));
+            Ok(RunOutput {
+                exit_code: 0,
+                stdout: "{}".to_owned(),
+                stderr: String::new(),
+            })
+        };
+        let schema = spec::schema(&[]).unwrap();
+        for (command, args) in [
+            ("create", json!(["--env", "A=hunter2", "--env=B=x=\"y"])),
+            (
+                "exec",
+                json!([
+                    "sbx_1",
+                    "--env=A=hunter2",
+                    "--cwd",
+                    "/tmp",
+                    "env",
+                    "--env",
+                    "C=1"
+                ]),
+            ),
+        ] {
+            let call = json!({"command": ["sandbox", command], "args": args, "confirm": true});
+            let call = call.as_object().unwrap();
+            let result = dispatch::call_tool(
+                "hippius_cli_run",
+                call,
+                &default_cfg(false),
+                &schema,
+                &mut runner,
+            );
+            assert_eq!(result.unwrap()["isError"], false);
+        }
+
+        assert_eq!(read.len(), 2, "two children ran");
+        let (create, _, _, create_env) = &read[0];
+        let (exec, _, _, exec_env) = &read[1];
+        assert!(
+            !create.contains("--env=") && !create.contains("--env "),
+            "{create}"
+        );
+        assert!(exec.ends_with(" sbx_1 --cwd /tmp env --env C=1"), "{exec}");
+        assert_eq!(create_env, r#"{"A":"hunter2","B":"x=\"y"}"#);
+        assert_eq!(exec_env, r#"{"A":"hunter2"}"#);
+        for (argv, file, mode, _) in &read {
+            assert!(!argv.contains("hunter2"), "{argv}");
+            assert_eq!(*mode, 0o600);
+            assert!(!std::path::Path::new(file).parent().unwrap().exists());
+        }
+    }
+
+    #[test]
+    fn args_without_env_values_stay_as_given_and_a_missing_temp_dir_is_an_error() {
+        let words =
+            |words: &[&str]| -> Vec<String> { words.iter().map(ToString::to_string).collect() };
+        let base = std::path::Path::new("/nonexistent/hipc");
+        let exec = words(&["sandbox", "exec"]);
+        for args in [
+            words(&["sbx_1", "--", "env", "--env", "A=1"]),
+            // Refused by the command line, so the child says why.
+            words(&["sbx_1", "--env", "no-value", "--", "env"]),
+        ] {
+            let (kept, file) = dispatch::env_in_a_file(base, &exec, args.clone()).unwrap();
+            assert_eq!(kept, args);
+            assert!(file.is_none());
+        }
+        let args = words(&["sbx_1", "--env", "A=1", "--", "env"]);
+        let error = dispatch::env_in_a_file(base, &exec, args).unwrap_err();
+        assert!(
+            error.to_string().contains("cannot create a directory"),
+            "{error}"
+        );
+    }
+
     struct BrokenPipeWriter;
     impl Write for BrokenPipeWriter {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {

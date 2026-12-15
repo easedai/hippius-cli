@@ -39,6 +39,32 @@ fn login_stores_the_token_in_a_private_dot_hippius() {
     assert!(text.contains(&format!("token = \"{TOKEN}\"")), "{text}");
 }
 
+/// A token file the group or others may read is stored all the same, with a warning in the
+/// document; a private one, or stdin, gives none.
+#[test]
+fn login_warns_of_a_token_file_others_can_read() {
+    let home = Home::new();
+    let file = home.file("token", TOKEN.as_bytes());
+    let login = || {
+        Hipc::without_api_url(&home)
+            .run(&["auth", "login", "--token-file", file.to_str().unwrap()])
+            .ok()
+    };
+    assert_eq!(login().get("warnings"), None);
+    for bits in [0o644, 0o440] {
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(bits)).unwrap();
+        let doc = login();
+        assert_eq!(doc["token_stored"], true);
+        assert_eq!(
+            doc["warnings"],
+            serde_json::json!([format!(
+                "the file `--token-file` names has mode {bits:04o}, so other users of this \
+                 machine may read the token in it; run `chmod 600` on it, or remove it"
+            )])
+        );
+    }
+}
+
 #[test]
 fn login_reads_stdin_for_a_dash_and_trims_whitespace() {
     let home = Home::new();

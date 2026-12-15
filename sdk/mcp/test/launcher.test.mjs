@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  isTurnedOn,
   MIN_HIPC_VERSION,
   compareSemver,
   findInstalledHipc,
@@ -27,6 +28,15 @@ test("parseSemver, compareSemver, and signalToExitCode handle versions and POSIX
   assert.equal(compareSemver("0.29.0", "0.28.0"), 1);
   assert.equal(signalToExitCode("SIGINT"), 130);
   assert.equal(signalToExitCode("SIGTERM"), 143);
+});
+
+test("isTurnedOn reads the install switches as install.sh does", () => {
+  for (const off of [undefined, "", "0", "false", "No", "OFF"]) {
+    assert.equal(isTurnedOn(off), false, String(off));
+  }
+  for (const on of ["1", "true", "yes", "on", "0\n", "2"]) {
+    assert.equal(isTurnedOn(on), true, on);
+  }
 });
 
 test("resolvePlatformTarget maps supported OS and architectures", () => {

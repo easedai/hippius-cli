@@ -1753,6 +1753,7 @@ dry_run_checks() {
   # The DNS credential is held to the config file's checks, so it is written owner-only.
   (umask 077 && printf '{"api_token": "%s"}\n' "$FAKE_DNS_TOKEN" >"$dir/dns.json")
   (umask 077 && printf '{"DB_PASSWORD": "%s"}\n' "$FAKE_APP_SECRET" >"$dir/app-secrets.json")
+  (umask 077 && printf '{"API_KEY": "%s"}\n' "$FAKE_APP_SECRET" >"$dir/sandbox-env.json")
   # The public development phrase of Substrate's test accounts: it holds nothing, and a
   # hotkey link's dry run reads it only to name the hotkey.
   (umask 077 && printf 'bottom drive obey lake curtain smoke basket hold race lonely fit walk\n' \
@@ -1825,6 +1826,11 @@ dry_run_checks() {
     --direct -- uname -a
   expect_requests "sandbox exec --direct dry-run fetches sandbox for direct mTLS attestation" \
     "GET $(route "sandbox exec" GET sbx_0123456789abcdef01234567)"
+  offline "sandbox exec --env-file --dry-run" 0 --dry-run sandbox exec \
+    sbx_0123456789abcdef01234567 --env-file "$dir/sandbox-env.json" -- uname -a
+  offline "sandbox exec with a name given twice" 2 --dry-run sandbox exec \
+    sbx_0123456789abcdef01234567 --env-file "$dir/sandbox-env.json" --env API_KEY=x -- uname -a
+  expect_code "sandbox exec refuses a name in --env-file and --env" usage
   offline "sandbox ls --dry-run" 0 --dry-run sandbox ls sbx_0123456789abcdef01234567
   expect_requests "sandbox ls dry-run fetches sandbox and mints tunnel ticket" \
     "GET $(route "sandbox ls" GET sbx_0123456789abcdef01234567)" \
@@ -1864,12 +1870,12 @@ dry_run_checks() {
     /workspace --yes
   expect_code "sandbox rm refuses /workspace itself" usage
   offline "sandbox forward --dry-run" 0 --dry-run sandbox forward \
-    sbx_0123456789abcdef01234567 8080:8000
+    sbx_0123456789abcdef01234567 8080:8000 --allow-host app.localhost
   expect_requests "sandbox forward dry-run fetches sandbox and mints tunnel ticket" \
     "GET $(route "sandbox forward" GET sbx_0123456789abcdef01234567)" \
     "POST $(route_ending "sandbox forward" POST /tunnel-ticket/ sbx_0123456789abcdef01234567)"
   offline "sandbox verify-receipt --dry-run" 0 --dry-run sandbox verify-receipt \
-    --receipt-file "$dir/message"
+    --receipt-file "$dir/message" --expected-owner-pk 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
   expect "sandbox verify-receipt dry-run action" \
     '.dry_run == true and .action == "verify_sandbox_receipt"'
   offline "dns prices --dry-run" 0 --dry-run dns prices

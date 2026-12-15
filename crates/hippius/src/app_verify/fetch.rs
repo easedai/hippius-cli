@@ -4,13 +4,14 @@
 #![forbid(unsafe_code)]
 
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest as _, Sha256};
 
 use super::ratls::FetchError;
 use crate::encode::hex;
+use crate::private_file::{Guarded, NamedBy, PrivateFile};
 
 /// Pinned Hippius App Engine release public key `v1` (32-byte Ed25519 verifying key in hex).
 pub const PINNED_RELEASE_KEY_V1_HEX: &str =
@@ -155,25 +156,138 @@ fn parse_head_floor_bytes(raw: &[u8]) -> Result<(u64, u8), String> {
     Ok((s, v))
 }
 
-fn check_and_advance_head_floor_inner(
-    path: &Path,
-    guarded: crate::private_file::Guarded,
+/// The subdirectory of the cache directory that holds one rollback floor per release key.
+const HEADS: &str = "heads";
+
+/// `what` in the cache directory that `named_by` moves: the flag `--cache-dir`, which names
+/// the directory, or the variable `HIPPIUS_CONFIG`, which names the config file beside it.
+fn in_cache(what: &'static str, holds: &'static str, named_by: &'static str) -> Guarded {
+    Guarded {
+        what,
+        holds,
+        included: None,
+        named_by: if named_by.starts_with("--") {
+            NamedBy::DirectoryFlag(named_by)
+        } else {
+            NamedBy::Variable(named_by)
+        },
+    }
+}
+
+/// Holds `cache_dir` to the config directory's checks: a directory, not a symlink to one, of
+/// the current user, that no one else can write. A missing directory passes, since whatever
+/// creates it creates it with mode `0700`, and so does a read-only one, which a run that
+/// needs no head floor can use. Creates nothing. `named_by` is as in
+/// [`check_and_advance_head_floor`].
+///
+/// # Errors
+///
+/// `usage`, with the `chmod` or the flag or variable that fixes it.
+pub fn check_cache_dir(cache_dir: &Path, named_by: &'static str) -> crate::Result<()> {
+    let cache = in_cache("the App Engine cache", "release data", named_by);
+    // Only the directory that would hold this name is checked.
+    PrivateFile::existing(&cache_dir.join(HEADS), cache)
+        .map(drop)
+        .map_err(|refused| {
+            // The variable moves the config file too, so it is not the way out here.
+            let linked = std::fs::symlink_metadata(cache_dir).is_ok_and(|m| m.is_symlink());
+            if linked && !named_by.starts_with("--") {
+                return refused.with_hint("remove the symlink; `hipc` creates the directory");
+            }
+            refused
+        })
+}
+
+/// The floor file of one scope, under its exclusive lock, and the floor it holds.
+struct LockedFloor {
+    file: PrivateFile,
+    seq: u64,
+    head_version: u8,
+    _lock: std::os::fd::OwnedFd,
+}
+
+fn floor_path(cache_dir: &Path, scope: &str) -> PathBuf {
+    let key = hex(&Sha256::digest(scope.as_bytes()));
+    cache_dir.join(HEADS).join(format!("{key}.json"))
+}
+
+fn floor_guarded(named_by: &'static str) -> Guarded {
+    in_cache(
+        "the App Engine release head floor",
+        "sequence numbers",
+        named_by,
+    )
+}
+
+/// The floor in the bytes of the file at `path`, or `(0, 0)` when there is no file.
+fn floor_of(path: &Path, raw: Option<&[u8]>, guarded: Guarded) -> Result<(u64, u8), crate::Error> {
+    let Some(raw) = raw else {
+        return Ok((0, 0));
+    };
+    parse_head_floor_bytes(raw).map_err(|why| {
+        let shown = crate::phrase::quote_path(path);
+        crate::Error::usage(
+            format!("{} {shown} is not valid: {why}", guarded.what),
+            format!("remove {shown} to record the floor again from the next head"),
+        )
+    })
+}
+
+impl LockedFloor {
+    fn open(cache_dir: &Path, named_by: &'static str, key_id: &str) -> crate::Result<Self> {
+        check_cache_dir(cache_dir, named_by)?;
+        let path = floor_path(cache_dir, &format!("release-key:{key_id}"));
+        let guarded = floor_guarded(named_by);
+        let file = PrivateFile::ensure(&path, guarded)?;
+        let lock = file.lock()?;
+        let raw = file.read()?;
+        let (seq, head_version) = floor_of(&path, raw.as_ref().map(|r| r.as_slice()), guarded)?;
+        Ok(Self {
+            file,
+            seq,
+            head_version,
+            _lock: lock,
+        })
+    }
+
+    /// Records `(seq, head_version)`. An unchanged floor is left as it is, so a run that sees
+    /// the same head writes nothing.
+    fn record(&self, seq: u64, head_version: u8) -> Result<(), HeadFloorError> {
+        if (seq, head_version) == (self.seq, self.head_version) {
+            return Ok(());
+        }
+        let json = format!("{{\"seq\":{seq},\"head_version\":{head_version}}}\n");
+        self.file
+            .write(json.as_bytes())
+            .map_err(HeadFloorError::Local)
+    }
+}
+
+/// Verifies that `(seq, head_version)` does not regress below the persisted floor for release
+/// key `key_id` in `cache_dir`, then atomically persists and directory-syncs the updated
+/// monotonic floor (`0600`) under an exclusive per-key file lock. A floor that is already
+/// `(seq, head_version)` is not rewritten. `named_by` is the flag (`--cache-dir`) or the
+/// variable (`HIPPIUS_CONFIG`) that moves `cache_dir`, which a local file error's hint names.
+///
+/// A floor belongs to one release key: the head format gives no order between the seqs two
+/// keys sign, and a new key may start again at 1, so they are never compared.
+///
+/// # Errors
+///
+/// Returns [`HeadFloorError::Local`] if the cache directory or its `heads` directory is a
+/// symlink or one another user can write, the directory cannot be created, the per-key lock
+/// cannot be acquired, an existing floor file is malformed, or the updated floor cannot be
+/// persisted; and [`HeadFloorError::Rollback`] if `head_version` or `seq` regresses below the
+/// recorded floor.
+pub fn check_and_advance_head_floor(
+    cache_dir: &Path,
+    named_by: &'static str,
+    key_id: &str,
     seq: u64,
     head_version: u8,
 ) -> Result<(), HeadFloorError> {
-    let file =
-        crate::private_file::PrivateFile::ensure(path, guarded).map_err(HeadFloorError::Local)?;
-    let _lock = file.lock().map_err(HeadFloorError::Local)?;
-    let (prev_seq, prev_ver) = match file.read().map_err(HeadFloorError::Local)? {
-        Some(raw) => parse_head_floor_bytes(&raw).map_err(|why| {
-            let shown = crate::phrase::quote_path(path);
-            HeadFloorError::Local(crate::Error::usage(
-                format!("{} {shown} is not valid: {why}", guarded.what),
-                format!("remove {shown} to record the floor again from the next head"),
-            ))
-        })?,
-        None => (0, 0),
-    };
+    let floor = LockedFloor::open(cache_dir, named_by, key_id).map_err(HeadFloorError::Local)?;
+    let (prev_seq, prev_ver) = (floor.seq, floor.head_version);
     if head_version < prev_ver {
         return Err(HeadFloorError::Rollback(format!(
             "index head version {head_version} is below version {prev_ver} already seen: a downgrade"
@@ -184,85 +298,55 @@ fn check_and_advance_head_floor_inner(
             "index head seq {seq} is below {prev_seq} already seen: a rolled-back index"
         )));
     }
-    // An unchanged floor is left as it is, so a run that sees the same head writes nothing.
-    if (seq, head_version) == (prev_seq, prev_ver) {
-        return Ok(());
-    }
-    let json = format!("{{\"seq\":{seq},\"head_version\":{head_version}}}\n");
-    file.write(json.as_bytes()).map_err(HeadFloorError::Local)
+    floor.record(seq, head_version)
 }
 
-/// Verifies that `(seq, head_version)` does not regress below the persisted floor for release
-/// key `key_id` in `cache_dir`, then atomically persists and directory-syncs the updated
-/// monotonic floor (`0600`) under an exclusive per-key file lock. A floor that is already
-/// `(seq, head_version)` is not rewritten. `named_by` is the flag (`--cache-dir`) or the
-/// variable (`HIPPIUS_CONFIG`) that moves `cache_dir`, which a local file error's hint names.
+/// The floor `(seq, head_version)` of release key `key_id`, `(0, 0)` when none is recorded,
+/// first raised to the one hipc 0.18 kept in the same `cache_dir` for the index at
+/// `index_location`, if that is higher. It never lowers a floor and, under the per-key lock,
+/// never loses one another run records meanwhile.
 ///
 /// # Errors
 ///
-/// Returns [`HeadFloorError::Local`] if any path component is a symlink or unsafe directory,
-/// the directory cannot be created, the per-key lock cannot be acquired, an existing floor
-/// file is malformed, or the updated floor cannot be persisted; and
-/// [`HeadFloorError::Rollback`] if `head_version` or `seq` regresses below the recorded floor.
-pub fn check_and_advance_head_floor(
+/// Returns [`HeadFloorError::Local`] as [`check_and_advance_head_floor`] does, for either
+/// floor file.
+pub fn merge_location_head_floor(
     cache_dir: &Path,
     named_by: &'static str,
     key_id: &str,
-    seq: u64,
-    head_version: u8,
-) -> Result<(), HeadFloorError> {
-    let scope = format!("release-key:{key_id}");
-    let key = hex(&Sha256::digest(scope.as_bytes()));
-    let path = cache_dir.join("heads").join(format!("{key}.json"));
-    let named_by = if named_by.starts_with("--") {
-        crate::private_file::NamedBy::Flag(named_by)
-    } else {
-        crate::private_file::NamedBy::Variable(named_by)
-    };
-    let guarded = crate::private_file::Guarded {
-        what: "the App Engine release head floor",
-        holds: "sequence numbers",
-        included: None,
-        named_by,
-    };
-    check_and_advance_head_floor_inner(&path, guarded, seq, head_version)
+    index_location: &str,
+) -> Result<(u64, u8), HeadFloorError> {
+    let floor = LockedFloor::open(cache_dir, named_by, key_id).map_err(HeadFloorError::Local)?;
+    let path = floor_path(cache_dir, index_location);
+    let guarded = floor_guarded(named_by);
+    let (seq, head_version) = PrivateFile::load(&path, guarded)
+        .and_then(|raw| floor_of(&path, raw.as_ref().map(|r| r.as_slice()), guarded))
+        .map_err(HeadFloorError::Local)?;
+    let merged = (seq.max(floor.seq), head_version.max(floor.head_version));
+    floor.record(merged.0, merged.1)?;
+    Ok(merged)
 }
 
-/// Reads the persisted `(min_seq, min_head_version)` anti-rollback floor for `scope` in `cache_dir`.
-pub fn load_cached_head_state(cache_dir: &Path, scope: &str) -> (u64, u8) {
-    let key = hex(&Sha256::digest(scope.as_bytes()));
-    let path = cache_dir.join("heads").join(format!("{key}.json"));
-    std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| {
-            let seq = v.get("seq")?.as_u64()?;
-            let ver = u8::try_from(v.get("head_version")?.as_u64()?).ok()?;
-            Some((seq, ver))
-        })
-        .unwrap_or((0, 0))
-}
-
-/// Updates the persisted `(min_seq, min_head_version)` floor for `scope` in `cache_dir`.
-pub fn store_cached_head_state(cache_dir: &Path, scope: &str, seq: u64, head_version: u8) {
-    let (prev_seq, prev_ver) = load_cached_head_state(cache_dir, scope);
-    let json = format!(
-        "{{\"seq\":{},\"head_version\":{}}}",
-        seq.max(prev_seq),
-        head_version.max(prev_ver)
-    );
-    let key = hex(&Sha256::digest(scope.as_bytes()));
-    write_cached_blob(cache_dir, "heads", &format!("{key}.json"), json.as_bytes());
+/// The cached blobs as messages name them. A blob that cannot be read or written is fetched
+/// again, so the messages reach no one.
+fn blobs() -> Guarded {
+    in_cache("the App Engine cache", "release data", "HIPPIUS_CONFIG")
 }
 
 /// Reads a cached blob `<cache_dir>/<subdir>/<name>`, verifying `expected_sha256` when given.
+/// `None` when there is none, or when the file or either directory fails the config file's
+/// checks: the caller then fetches it again.
 pub fn read_cached_blob(
     cache_dir: &Path,
     subdir: &str,
     name: &str,
     expected_sha256: Option<&str>,
 ) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(cache_dir.join(subdir).join(name)).ok()?;
+    check_cache_dir(cache_dir, "HIPPIUS_CONFIG").ok()?;
+    let file = PrivateFile::existing(&cache_dir.join(subdir).join(name), blobs()).ok()??;
+    // No cached blob is larger than an OVMF image.
+    let mut read = file.read_at_most(super::digest::MAX_OVMF_BYTES).ok()??;
+    let bytes = std::mem::take(&mut *read);
     if let Some(want) = expected_sha256
         && !hex(&Sha256::digest(&bytes)).eq_ignore_ascii_case(want)
     {
@@ -271,22 +355,17 @@ pub fn read_cached_blob(
     Some(bytes)
 }
 
-/// Best-effort write of `<cache_dir>/<subdir>/<name>` with private permissions on Unix.
+/// Best-effort write of `<cache_dir>/<subdir>/<name>` with mode `0600`, through a new
+/// temporary file and a rename, in directories held to the config directory's checks. A blob
+/// that cannot be written is fetched again by the next run.
 pub fn write_cached_blob(cache_dir: &Path, subdir: &str, name: &str, bytes: &[u8]) {
-    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-    let dir = cache_dir.join(subdir);
-    let mut b = std::fs::DirBuilder::new();
-    b.recursive(true).mode(0o700);
-    if b.create(&dir).is_err() {
-        return;
-    }
-    let path = dir.join(name);
-    if std::fs::write(&path, bytes).is_ok() {
-        drop(std::fs::set_permissions(
-            &path,
-            std::fs::Permissions::from_mode(0o600),
-        ));
-    }
+    let write = || -> crate::Result<()> {
+        check_cache_dir(cache_dir, "HIPPIUS_CONFIG")?;
+        let file = PrivateFile::ensure(&cache_dir.join(subdir).join(name), blobs())?;
+        let _lock = file.lock()?;
+        file.write(bytes)
+    };
+    drop(write());
 }
 
 #[cfg(test)]
@@ -338,10 +417,6 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("hipc-fetch-cache-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
-        assert_eq!(load_cached_head_state(&dir, "s"), (0, 0));
-        store_cached_head_state(&dir, "s", 5, 2);
-        store_cached_head_state(&dir, "s", 3, 1);
-        assert_eq!(load_cached_head_state(&dir, "s"), (5, 2));
         let payload = b"blob-bytes";
         let sha = hex(&Sha256::digest(payload));
         write_cached_blob(&dir, "ovmf", "x.fd", payload);
@@ -385,6 +460,122 @@ mod tests {
         handle.join().unwrap();
         // Listener is dropped now: connection refused exercises `.call().map_err(...)`.
         assert!(fetch_public_url(&url, 16, Duration::from_millis(200)).is_err());
+    }
+
+    /// An empty directory of the current user, mode 0700.
+    fn private_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hipc-{name}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir(&dir).unwrap();
+        set_mode(&dir, 0o700);
+        dir
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn the_cache_directory_is_held_to_the_config_directory_checks() {
+        let top = private_dir("cache-dir-check");
+        let dir = top.join("cache");
+        check_cache_dir(&dir, "--cache-dir").unwrap();
+        assert!(!dir.exists(), "the check creates nothing");
+        std::fs::create_dir(&dir).unwrap();
+        for mode in [0o500, 0o700, 0o755] {
+            set_mode(&dir, mode);
+            check_cache_dir(&dir, "--cache-dir").unwrap();
+        }
+        for mode in [0o775, 0o777] {
+            set_mode(&dir, mode);
+            let refused = check_cache_dir(&dir, "--cache-dir").unwrap_err();
+            assert_eq!(refused.code(), crate::Code::Usage);
+            assert!(refused.hint().unwrap().contains("chmod 700"), "{refused:?}");
+        }
+        set_mode(&dir, 0o700);
+        let link = top.join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        for (named_by, hint) in [
+            (
+                "--cache-dir",
+                "pass `--cache-dir` the directory the symlink points to",
+            ),
+            (
+                "HIPPIUS_CONFIG",
+                "remove the symlink; `hipc` creates the directory",
+            ),
+        ] {
+            let refused = check_cache_dir(&link, named_by).unwrap_err();
+            assert_eq!(refused.code(), crate::Code::Usage);
+            assert_eq!(refused.hint(), Some(hint));
+        }
+        std::fs::remove_dir_all(&top).unwrap();
+    }
+
+    #[test]
+    fn a_cached_blob_replaces_its_name_and_is_kept_only_in_private_directories() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = private_dir("cache-blobs");
+        let other = dir.join("other");
+        std::fs::write(&other, b"unchanged").unwrap();
+        set_mode(&other, 0o600);
+        std::fs::create_dir(dir.join("ovmf")).unwrap();
+        set_mode(&dir.join("ovmf"), 0o700);
+        let blob = dir.join("ovmf/x.fd");
+        std::os::unix::fs::symlink(&other, &blob).unwrap();
+        assert_eq!(read_cached_blob(&dir, "ovmf", "x.fd", None), None);
+        write_cached_blob(&dir, "ovmf", "x.fd", b"blob");
+        assert_eq!(std::fs::read(&other).unwrap(), b"unchanged");
+
+        std::fs::remove_file(&blob).unwrap();
+        write_cached_blob(&dir, "ovmf", "x.fd", b"first");
+        write_cached_blob(&dir, "ovmf", "x.fd", b"blob");
+        let read = || read_cached_blob(&dir, "ovmf", "x.fd", None);
+        assert_eq!(read().as_deref(), Some(&b"blob"[..]));
+        let mode = std::fs::metadata(&blob).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        for shared in [dir.clone(), dir.join("ovmf")] {
+            set_mode(&shared, 0o777);
+            assert_eq!(read(), None);
+            write_cached_blob(&dir, "ovmf", "y.fd", b"blob");
+            assert!(!dir.join("ovmf/y.fd").exists());
+            set_mode(&shared, 0o700);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_floor_kept_by_index_location_only_raises_the_per_key_floor() {
+        let dir = private_dir("merge-floor");
+        let merge = || merge_location_head_floor(&dir, "--cache-dir", "k1", "idx");
+        assert_eq!(merge().unwrap(), (0, 0));
+        let old = floor_path(&dir, "idx");
+        let keep = |floor: &str| {
+            std::fs::write(&old, floor).unwrap();
+            set_mode(&old, 0o600);
+        };
+        keep(r#"{"seq":5,"head_version":1}"#);
+        assert_eq!(merge().unwrap(), (5, 1));
+        check_and_advance_head_floor(&dir, "--cache-dir", "k1", 9, 2).unwrap();
+        assert_eq!(merge().unwrap(), (9, 2));
+        assert!(matches!(
+            check_and_advance_head_floor(&dir, "--cache-dir", "k1", 8, 2),
+            Err(HeadFloorError::Rollback(_))
+        ));
+        // Another key signs its own sequence.
+        check_and_advance_head_floor(&dir, "--cache-dir", "k2", 1, 2).unwrap();
+
+        keep("garbage");
+        assert!(matches!(
+            merge(),
+            Err(HeadFloorError::Local(e)) if e.code() == crate::Code::Usage
+                && e.message().contains(&*old.to_string_lossy())
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

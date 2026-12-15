@@ -26,11 +26,10 @@ use std::path::Path;
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
-use crate::error::{Error, Result};
-use crate::phrase::quote_path;
+use crate::error::Result;
 use crate::private_file::{Guarded, NamedBy};
-use crate::private_object::load_private_object;
-use crate::secret::{SecretValue, clear_owned};
+use crate::private_object::load_private_texts;
+use crate::secret::SecretValue;
 
 /// The secrets of an app, loaded from their file. Its `Debug` counts the secrets and shows
 /// neither a name nor a value.
@@ -65,33 +64,8 @@ impl AppSecrets {
             included: None,
             named_by: NamedBy::Flag(flag),
         };
-        let refuse = |problem: &str| {
-            Error::usage(
-                format!("the secrets file {} {problem}", quote_path(path)),
-                file_hint(flag),
-            )
-        };
-        let mut file = load_private_object(path, guarded, &file_hint(flag))?
-            .map_err(|problem| refuse(&problem.describe("a secret")))?;
-        let mut secrets = Vec::with_capacity(file.len());
-        let mut not_text = None;
-        for (name, value) in std::mem::take(&mut *file) {
-            match value {
-                Value::String(text) => secrets.push((name, Zeroizing::new(text))),
-                // Every string is still taken, so each is cleared on the way out, and so is
-                // anything else.
-                other => {
-                    clear_owned(other);
-                    not_text = not_text.or(Some(name));
-                }
-            }
-        }
-        if let Some(name) = not_text {
-            return Err(refuse(&format!(
-                "sets {} to something other than a string",
-                quote_name(&name)
-            )));
-        }
+        let hint = file_hint(flag);
+        let secrets = load_private_texts(path, guarded, ("a secret", &hint), quote_name)?;
         Ok(Self { flag, secrets })
     }
 
@@ -182,6 +156,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::error::Error;
 
     const FLAG: &str = "--secrets-file";
 

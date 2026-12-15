@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use hippius::app_verify::{
-    DEFAULT_KDS_BASE_URL, MAX_OVMF_BYTES, ReleaseKey, TrustRoots, TrustedManifest,
-    TrustedManifests, manifest, parse_pin_file,
+    ChainTime, DEFAULT_KDS_BASE_URL, MAX_OVMF_BYTES, ReleaseKey, TrustRoots, TrustedManifest,
+    TrustedManifests, check_cache_dir, manifest, parse_pin_file,
 };
 use hippius::{Error, Result, phrase, sha256_hex};
 use serde_json::Value;
@@ -57,6 +57,11 @@ pub(super) struct LoadedTrust {
 impl<'a> PreparedTrust<'a> {
     /// Reads and validates local files and trust flags before `--dry-run` or network I/O.
     pub(super) fn prepare(flags: &'a TrustFlags, live: bool) -> Result<Self> {
+        // A directory the caller names is refused here; the default one only where a head
+        // floor needs it, since a run without one works with no cache.
+        if let Some(dir) = &flags.cache_dir {
+            check_cache_dir(dir, "--cache-dir")?;
+        }
         let mut local_manifests = Vec::new();
         for path in &flags.manifest_files {
             let input = Input {
@@ -187,7 +192,7 @@ impl<'a> PreparedTrust<'a> {
         self,
         timeout: Duration,
         hint: &TrustHint<'_>,
-        roots: &TrustRoots,
+        (roots, time): (&TrustRoots, ChainTime),
     ) -> Result<LoadedTrust> {
         let cache_dir = effective_cache_dir(self.flags).ok();
         let mut available = self.local_manifests;
@@ -221,7 +226,9 @@ impl<'a> PreparedTrust<'a> {
         let wanted = (hint.verity_root, hint.manifest_sha);
         load_missing_ovmfs(&manifests, wanted, self.flags, &mut ovmf_images, timeout);
         let fetched_vceks = match &hint.certs {
-            Some(certs) => resolve_public_vceks(certs, roots, cache_dir.as_deref(), timeout),
+            Some(certs) => {
+                resolve_public_vceks(certs, (roots, time), cache_dir.as_deref(), timeout)
+            }
             None => Vec::new(),
         };
         Ok(LoadedTrust {
@@ -298,7 +305,7 @@ mod tests {
         assert!(
             PreparedTrust::prepare(&f_tampered, false)
                 .unwrap()
-                .load(timeout, &hint, &fx.roots)
+                .load(timeout, &hint, (&fx.roots, ChainTime::Recorded))
                 .is_err()
         );
 
@@ -318,7 +325,7 @@ mod tests {
         assert!(
             PreparedTrust::prepare(&f_missing_pin, false)
                 .unwrap()
-                .load(timeout, &hint, &fx.roots)
+                .load(timeout, &hint, (&fx.roots, ChainTime::Recorded))
                 .is_err()
         );
 
@@ -334,7 +341,7 @@ mod tests {
         assert!(
             PreparedTrust::prepare(&f_missing_idx, false)
                 .unwrap()
-                .load(timeout, &hint, &fx.roots)
+                .load(timeout, &hint, (&fx.roots, ChainTime::Recorded))
                 .is_err()
         );
 
@@ -343,7 +350,7 @@ mod tests {
         f_ok.ovmf_files = vec![fx.ovmf_path.clone()];
         let loaded = PreparedTrust::prepare(&f_ok, false)
             .unwrap()
-            .load(timeout, &hint, &fx.roots)
+            .load(timeout, &hint, (&fx.roots, ChainTime::Recorded))
             .unwrap();
         assert_eq!(loaded.ovmf_images.len(), 1);
     }
