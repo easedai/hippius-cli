@@ -11,7 +11,7 @@ use hippius::routes::sandboxes;
 use serde_json::{Value, json};
 
 use crate::common::{
-    Hipc, Home, Reply, Server, draft, permission_bits_apply, route_each_of, route_of,
+    Hipc, Home, Reply, Run, Server, draft, permission_bits_apply, route_each_of, route_of,
 };
 
 const SBX: &str = "sbx_0123456789abcdef01234567";
@@ -199,7 +199,12 @@ fn create_trial_daily_launch_cap_is_not_retryable() {
     assert_eq!(err["retry_after_ms"], Value::Null);
     assert_eq!(err["http_status"], json!(429));
     let hint = err["hint"].as_str().unwrap();
-    assert!(hint.contains("daily sandbox launch limit"), "{hint}");
+    assert!(hint.contains("3 in any 24 hours"), "{hint}");
+    assert!(
+        hint.contains("`created_at` in `hipc sandbox list`"),
+        "{hint}"
+    );
+    assert!(!hint.contains("midnight"), "{hint}");
     assert!(!hint.contains("wait a minute"), "{hint}");
 }
 
@@ -668,6 +673,122 @@ fn dry_runs_of_in_sandbox_commands_need_no_owner_key_file() {
     assert!(empty_srv.requests().is_empty());
 }
 
+/// Runs `sandbox create` with no owner key yet, under a `~/.config` with `mode`.
+fn create_under_config_mode(mode: u32, dry_run: bool) -> (Home, Server, Run) {
+    let home = Home::new();
+    let config = home.path().join(".config");
+    std::fs::create_dir(&config).expect("the directory is new");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(mode)).expect("it is ours");
+    let srv = Server::start(vec![route_of(
+        &sandboxes::SANDBOX_CREATE,
+        [],
+        Reply::json(201, &sandbox_json(SBX, "starting", "", false, "")),
+    )]);
+    let mut args = vec!["sandbox", "create", "--no-wait", "--yes"];
+    if dry_run {
+        args.push("--dry-run");
+    }
+    let run = Hipc::against(&home, &srv).run(&args);
+    (home, srv, run)
+}
+
+#[test]
+fn create_makes_no_owner_key_under_a_config_directory_others_can_write() {
+    for dry_run in [false, true] {
+        let (home, srv, run) = create_under_config_mode(0o777, dry_run);
+        let err = run.fails(2, "usage");
+        assert!(err["message"].as_str().unwrap().contains(".config"));
+        assert!(err["hint"].as_str().unwrap().contains("chmod go-w"));
+        assert!(srv.requests().is_empty());
+        assert!(!home.path().join(".config/hippius").exists());
+    }
+    let (home, _srv, run) = create_under_config_mode(0o755, false);
+    run.ok();
+    assert!(
+        home.path()
+            .join(".config/hippius/sandbox_owner.key")
+            .exists()
+    );
+}
+
+#[test]
+fn start_refuses_an_answer_about_another_sandbox_and_keeps_it() {
+    let home = Home::new();
+    let srv = Server::start(vec![route_of(
+        &sandboxes::SANDBOX_START,
+        [&SBX],
+        Reply::json(200, &sandbox_json("sbx_other", "ready", "", true, "")),
+    )]);
+    let run = Hipc::against(&home, &srv).run(&["sandbox", "start", SBX, "--yes"]);
+    assert_eq!(run.code(), Some(1), "{}", run.stderr());
+    assert!(run.stderr().contains("sbx_other"), "{}", run.stderr());
+    assert!(run.stdout().contains("sbx_other"), "{}", run.stdout());
+}
+
+#[test]
+fn commands_refuse_a_bad_verity_roots_variable_and_another_sandboxs_document() {
+    let home = Home::new();
+    let (key_path, pk_hex) = write_owner_key(&home, "owner.key", [0x22_u8; 32]);
+    let empty_srv = Server::start(vec![]);
+
+    // A malformed or empty HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS is usage, and nothing is sent.
+    for malformed in ["not-hex", "", ","] {
+        let bad_verity_env = Hipc::against(&home, &empty_srv)
+            .env("HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS", malformed)
+            .run(&[
+                "sandbox",
+                "exec",
+                SBX,
+                "--owner-key-file",
+                key_path.to_str().unwrap(),
+                "--",
+                "echo",
+                "hi",
+            ])
+            .fails(2, "usage");
+        assert!(
+            bad_verity_env["message"]
+                .as_str()
+                .unwrap()
+                .contains("HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS")
+        );
+    }
+
+    // An answer about another sandbox, or about none, is refused before it is used.
+    for (answer, names) in [
+        (
+            sandbox_json("sbx_other", "ready", &pk_hex, true, ""),
+            "`sbx_other`",
+        ),
+        ("{}".to_owned(), "without a `sandbox_id`"),
+    ] {
+        let other_srv = Server::start(vec![route_of(
+            &sandboxes::SANDBOX,
+            [&SBX],
+            Reply::json(200, &answer),
+        )]);
+        for command in [
+            vec![
+                "exec",
+                SBX,
+                "--owner-key-file",
+                key_path.to_str().unwrap(),
+                "id",
+            ],
+            vec!["convert-to-vm", SBX, "--skip-files", "--yes"],
+        ] {
+            let args: Vec<&str> = [vec!["sandbox"], command].concat();
+            let err = Hipc::against(&home, &other_srv)
+                .run(&args)
+                .fails(1, "internal");
+            let message = err["message"].as_str().unwrap();
+            assert!(message.contains(names), "{message}");
+        }
+        assert!(other_srv.requests().iter().all(|r| r.method == "GET"));
+    }
+    assert!(empty_srv.requests().is_empty());
+}
+
 #[test]
 fn direct_mtls_commands_fail_closed_on_bad_attestation_and_invalid_paths() {
     let home = Home::new();
@@ -699,27 +820,6 @@ fn direct_mtls_commands_fail_closed_on_bad_attestation_and_invalid_paths() {
             .as_str()
             .unwrap()
             .contains("local SEV-SNP attestation verification failed")
-    );
-
-    // Invalid HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS fails closed with validation error.
-    let bad_verity_env = Hipc::against(&home, &bad_att_srv)
-        .env("HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS", "not-hex")
-        .run(&[
-            "sandbox",
-            "exec",
-            SBX,
-            "--owner-key-file",
-            key_path.to_str().unwrap(),
-            "--",
-            "echo",
-            "hi",
-        ])
-        .fails(1, "validation");
-    assert!(
-        bad_verity_env["message"]
-            .as_str()
-            .unwrap()
-            .contains("HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS")
     );
 
     // Owner key mismatch fails closed with validation error.
@@ -1044,6 +1144,7 @@ fn idempotency_key_jobs_forward_and_verify_receipt_cli_contracts_hold() {
 
     // 4. `sandbox verify-receipt` runs completely offline with NO token configured!
     let unauthed_home = Home::new();
+    let owner_pk = "ab".repeat(32);
     let dry_verify = Hipc::tokenless(&unauthed_home, &empty_srv)
         .run(&[
             "--dry-run",
@@ -1051,6 +1152,8 @@ fn idempotency_key_jobs_forward_and_verify_receipt_cli_contracts_hold() {
             "verify-receipt",
             "--receipt-file",
             receipt_input.to_str().unwrap(),
+            "--expected-owner-pk",
+            &owner_pk,
         ])
         .ok();
     assert_eq!(dry_verify["action"], json!("verify_sandbox_receipt"));
@@ -1061,6 +1164,8 @@ fn idempotency_key_jobs_forward_and_verify_receipt_cli_contracts_hold() {
             "verify-receipt",
             "--receipt-file",
             receipt_input.to_str().unwrap(),
+            "--expected-owner-pk",
+            &owner_pk,
         ])
         .fails(1, "validation");
     assert!(
@@ -1069,6 +1174,20 @@ fn idempotency_key_jobs_forward_and_verify_receipt_cli_contracts_hold() {
             .unwrap()
             .contains("sandbox execution receipt verification failed")
     );
+
+    // The owner key to believe is required.
+    let unnamed = Hipc::tokenless(&unauthed_home, &empty_srv)
+        .run(&[
+            "sandbox",
+            "verify-receipt",
+            "--receipt-file",
+            receipt_input.to_str().unwrap(),
+        ])
+        .fails(2, "usage");
+    let message = unnamed["message"].as_str().unwrap();
+    assert!(message.contains("--expected-owner-pk <HEX>"), "{message}");
+    let hint = unnamed["hint"].as_str().unwrap();
+    assert!(hint.contains("verify-receipt --help"), "{hint}");
     assert!(empty_srv.requests().is_empty());
 }
 

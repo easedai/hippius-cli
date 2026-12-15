@@ -16323,7 +16323,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Write a mode-0600 signed hardware-attested execution receipt JSON file to this new path"
+          "help": "Write a mode-0600 execution receipt, signed with the owner key, to this new JSON file"
         },
         {
           "name": "--direct",
@@ -16749,7 +16749,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
         "sandbox",
         "verify-receipt"
       ],
-      "about": "Verify a hardware-attested sandbox execution receipt offline without an API token",
+      "about": "Verify offline that a sandbox execution receipt is the statement of the owner you name",
       "effect": "read_only",
       "confirmation": false,
       "reveal": false,
@@ -16781,11 +16781,11 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
         {
           "name": "--expected-owner-pk",
           "value_name": "HEX",
-          "required": false,
+          "required": true,
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Require the receipt signer and measured_cmdline owner public key to match this 64-character lowercase hex Ed25519 public key"
+          "help": "The Ed25519 public key of the sandbox owner whose receipt this must be, as 64 lowercase hex characters: get it from that owner (owner_ed25519_pk in hipc sandbox get), not from the receipt"
         }
       ],
       "required_groups": [],

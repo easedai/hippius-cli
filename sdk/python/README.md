@@ -25,7 +25,7 @@ Passing `env` needs a `hipc` newer than 0.28.0: the values go to it in a private
 Install `hippius-sandbox` directly from GitHub:
 
 ```sh
-pip install "git+https://github.com/thenervelab/hippius-cli.git#subdirectory=sdk/python"
+pip install "git+https://github.com/thenervelab/hippius-cli.git@v0.28.0#subdirectory=sdk/python"
 ```
 
 ## Quick Start
@@ -37,7 +37,10 @@ with Sandbox.create(template="python-3.12", flavor="nano", ttl=900) as sbx:
     res = sbx.exec(["python3", "-c", "print(6 * 7)"], receipt_out="receipt.json")
     print(res.stdout)  # "42\n"
 
-    verdict = Sandbox.verify_receipt("receipt.json")
+    # Whoever verifies a receipt names the owner it must come from.
+    verdict = Sandbox.verify_receipt(
+        "receipt.json", expected_owner_pk=sbx.data["owner_ed25519_pk"]
+    )
     assert verdict.verified
 
     job = sbx.exec_detach(["python3", "-m", "http.server", "8000"], cwd="/workspace")

@@ -379,11 +379,14 @@ class SandboxPythonSdkTests(unittest.TestCase):
 
         verdict = Sandbox.verify_receipt(
             self.dir / "rcpt.json",
+            expected_owner_pk="ef" * 32,
             expected_measurement="ab" * 48,
             hipc_bin=str(self.hipc_path),
         )
         self.assertTrue(verdict.verified)
         self.assertEqual(verdict.product, "Genoa")
+        verify_argv = self._logged_calls()[-1]["argv"]
+        self.assertIn("--expected-owner-pk=" + "ef" * 32, verify_argv)  # type: ignore[arg-type]
 
         # Verify token was NEVER passed on argv in any call!
         calls = self._logged_calls()

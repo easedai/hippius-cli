@@ -13,14 +13,16 @@
 //! the token cannot answer a question asked later in the same run.
 //!
 //! The unbuffered reader and the discard of what was typed ahead serve the confirmation
-//! question and a secret file read from stdin too.
+//! question and a secret file read from stdin too. The browser sign-in, which reads nothing,
+//! discards what was typed while it waited ([`DiscardTyped`]).
 
 use std::io::{self, Read};
 use std::os::fd::{AsFd as _, BorrowedFd};
 
+use rustix::process::getpgrp;
 use rustix::termios::{
     InputModes, LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios, tcflush,
-    tcgetattr, tcsetattr,
+    tcgetattr, tcgetpgrp, tcsetattr,
 };
 use zeroize::Zeroizing;
 
@@ -65,6 +67,32 @@ fn read_line_from(fd: BorrowedFd<'_>, ask: impl FnOnce()) -> io::Result<Typed> {
 /// checked that stdin is a terminal ([`crate::output::Terminal::can_prompt`]).
 pub(crate) fn discard_typed_ahead() {
     let _best_effort = tcflush(io::stdin().as_fd(), QueueSelector::IFlush);
+}
+
+/// Discards what was typed at the terminal on stdin when dropped, so a command that waits
+/// without reading leaves no line behind for the shell to run. The caller has checked that
+/// stdin is a terminal ([`crate::output::Terminal::can_prompt`]).
+///
+/// Echo stays on meanwhile. Turning it off would need it put back however the wait ends, and
+/// `hipc` installs no signal handler (tenet 4), so a `kill` during a wait of up to 30 minutes
+/// would leave the shell's terminal silent. Ctrl-C needs nothing here: the terminal itself
+/// drops the typed input when it sends the signal.
+#[must_use = "what was typed is discarded when this is dropped"]
+pub(crate) struct DiscardTyped;
+
+impl Drop for DiscardTyped {
+    fn drop(&mut self) {
+        if !in_background(io::stdin().as_fd()) {
+            discard_typed_ahead();
+        }
+    }
+}
+
+/// Whether this process is in the background of the terminal on `fd`, as under `timeout` or
+/// after `bg`: a flush from there would stop it (`SIGTTOU`). A terminal that is not this
+/// process's controlling one answers with an error, and stops nothing.
+fn in_background(fd: BorrowedFd<'_>) -> bool {
+    tcgetpgrp(fd).is_ok_and(|foreground| foreground != getpgrp())
 }
 
 /// A descriptor read with `read(2)` and no buffer, so no copy of what it reads is kept

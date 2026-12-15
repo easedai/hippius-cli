@@ -1545,7 +1545,7 @@ const PROXY_VARIABLES: [&str; 6] = [
 /// # Errors
 ///
 /// `usage` when the first set variable is not an `http` or `https` proxy URL.
-fn proxy_from_env() -> Result<Option<ureq::Proxy>> {
+pub(crate) fn proxy_from_env() -> Result<Option<ureq::Proxy>> {
     let Some((name, value)) = PROXY_VARIABLES.iter().find_map(|name| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())
@@ -2577,6 +2577,10 @@ fn transport_error_as(
     );
     let error = Error::new(failure, message)
         .with_details(serde_json::json!({ "transport_error": error.to_string() }));
+    let error = match kind {
+        Transport::MaybeSent => error.with_answer_lost(),
+        Transport::NotSent | Transport::Refused => error,
+    };
     let error = match kind {
         Transport::Refused => error,
         // A write that may have been sent is `partial`, and not retryable: a retry could

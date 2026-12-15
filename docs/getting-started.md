@@ -20,9 +20,9 @@ curl -q --proto '=https' --tlsv1.2 -fsSL https://github.com/thenervelab/hippius-
 
   Homebrew 6.0.0 and later load a formula from a third-party tap only once the tap or the formula is trusted. Installing by the full name trusts that formula, but a command that names it by its short name, such as `brew upgrade hipc`, is refused until then, so the `brew trust` line trusts the whole tap. Homebrew before 6.0.0 does not need it, and one before 5.1.15 answers it with `Unknown command: brew trust`, which is harmless: the install line still runs. Each release updates the formula, and `brew upgrade hipc` installs it.
 - The tap's `hipc` was the IPFS-era tool of that name, version 0.0.x. On a machine that has it, `brew trust thenervelab/tap` and then `brew upgrade hipc` move it onto this one.
-- Python SDK (`hippius-sandbox`, wraps `hipc`): `pip install "git+https://github.com/thenervelab/hippius-cli.git#subdirectory=sdk/python"`.
+- Python SDK (`hippius-sandbox`, wraps `hipc`): `pip install "git+https://github.com/thenervelab/hippius-cli.git@v0.28.0#subdirectory=sdk/python"`.
 - PyPI (`hippius`, native binary wheels for macOS Apple silicon/Intel and static Linux x86_64/aarch64): `pip install --upgrade hippius`, `uv tool install hippius`, or `pipx install hippius` (installs the `hipc` command, superseding the retired 0.2.x IPFS Python SDK). **Do not run** `pip install hipc`: `hipc` on PyPI is an unrelated third-party package, not Hippius.
-- From source: `cargo install --locked --git https://github.com/thenervelab/hippius-cli hippius-cli`.
+- From source: `cargo install --locked --git https://github.com/thenervelab/hippius-cli --tag v0.28.0 hippius-cli`.
 - To uninstall, remove the binary; remove `~/.hippius` too to forget the token.
 
 Then run `hipc version`.

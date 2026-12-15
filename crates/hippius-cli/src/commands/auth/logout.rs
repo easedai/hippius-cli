@@ -24,7 +24,7 @@ use crate::commands::{Printed, local_dry_run, object};
 use crate::context::{self, Confirmed, Context, Question};
 
 /// Where the console lists the tokens of an account, to revoke one `hipc` did not.
-const CONSOLE_TOKENS: &str = "https://console.hippius.com/dashboard/settings";
+pub(super) const CONSOLE_TOKENS: &str = "https://console.hippius.com/dashboard/settings";
 
 /// Which stored tokens a logout revokes on the server before it removes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

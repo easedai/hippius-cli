@@ -24,8 +24,8 @@ use hippius::routes::{
     },
 };
 use hippius::sandbox::{
-    AgentExecRequest, AgentExecResult, SandboxAgentClient, SandboxOwnerKey, WsByteStream,
-    verify_sandbox_attestation, verify_sandbox_tunnel_attestation,
+    AgentExecRequest, AgentExecResult, SandboxAgentClient, SandboxAttestationPolicy,
+    SandboxOwnerKey, WsByteStream, verify_sandbox_attestation, verify_sandbox_tunnel_attestation,
 };
 use hippius::{Client, Code, Error, Failure, Request, Result, SideEffects, phrase, view_of};
 use serde_json::{Value, json};
@@ -35,6 +35,7 @@ use crate::cli::{
     SandboxLs, SandboxRm, SandboxStart, SandboxStatusFilter, SandboxStop, SandboxTarget,
 };
 use crate::commands::compute::balance_hint;
+use crate::commands::files::private_dir;
 use crate::commands::poll::{Schedule, Turn, Wait, poll_until};
 use crate::commands::{self, Printed, keyed_list, print_body, print_keyed_list, with_query};
 use crate::context::{Context, Gate, Write, WritePlan};
@@ -152,6 +153,8 @@ impl<'a> AgentConnect<'a> {
         expect(clippy::unused_self, reason = "test config_path override reads self")
     )]
     pub(super) fn load_client(&self, ctx: &Context<'_>) -> Result<Client> {
+        // Refused before the first request, so a malformed variable sends nothing (tenet 4).
+        SandboxAttestationPolicy::from_env()?;
         #[cfg(test)]
         if let Some(path) = self.config_path {
             return ctx.authed_client(&hippius::ConfigFile::load(path.to_path_buf())?);
@@ -213,6 +216,22 @@ pub(super) fn verify_connected_agent_from_client<'a>(
     Ok(agent)
 }
 
+/// Refuses `doc`, the API's answer for the sandbox `id`, when it describes another sandbox or
+/// names none: what a command reads from it, such as the agent's address and key, would be
+/// another sandbox's.
+pub(super) fn check_document_names(doc: &Value, id: &SandboxId) -> Result<()> {
+    let view: SandboxView = view_of(doc);
+    let answered = match view.resolved_id() {
+        Some(named) if named == id.as_str() => return Ok(()),
+        Some(other) => format!("with the document of the sandbox {}", phrase::quote(other)),
+        None => "without a `sandbox_id`".to_owned(),
+    };
+    Err(Error::internal(format!(
+        "the API answered for the sandbox `{id}` {answered}"
+    ))
+    .with_hint(format!("run `hipc sandbox get {id}` to see the answer")))
+}
+
 fn verify_connected_agent_full<'a>(
     ctx: &'a Context<'_>,
     id: &SandboxId,
@@ -225,6 +244,7 @@ fn verify_connected_agent_full<'a>(
         .about(format!("get the sandbox `{id}` for mTLS attestation"));
     let response = map_result(ctx, ctx.send(&client, &request))?;
     let doc = response.document()?;
+    check_document_names(&doc, id)?;
     let view: SandboxView = view_of(&doc);
     let hinted = |error| with_not_ready_hint(error, &view, id);
     let agent = if direct {
@@ -333,10 +353,12 @@ fn create_with_connect(
     let key_file = args.owner_key_file.as_deref();
     // With no key file yet, the real run generates the key, so a dry run cannot know its
     // public half and names a placeholder rather than a key nobody will send.
-    let preview_pk = SandboxOwnerKey::load_if_present(key_file, home_dir())?.map_or_else(
-        || OWNER_PK_PLACEHOLDER.to_owned(),
-        |key| key.public_key_hex(),
-    );
+    let preview_pk = if let Some(key) = SandboxOwnerKey::load_if_present(key_file, home_dir())? {
+        key.public_key_hex()
+    } else {
+        check_new_key_parent(home_dir())?;
+        OWNER_PK_PLACEHOLDER.to_owned()
+    };
     let client = connect.load_client(ctx)?;
     let action = create_action(args);
     let preview_req = build_create_request(args, &preview_pk, &action);
@@ -393,6 +415,34 @@ fn create_with_connect(
         )?;
     }
     Ok(Printed::Document(ready_doc))
+}
+
+/// Refuses to generate the owner key under a `~/.config` that another user can write. The
+/// `hippius` directory in it is held to the config directory's checks; this one is a directory
+/// the person made, so it is held to [`private_dir`]'s rule, which passes the 0775 of a private
+/// group. A missing one is created with mode 0700.
+fn check_new_key_parent(home: Option<PathBuf>) -> Result<()> {
+    let parent = home.map(|home| home.join(".config"));
+    let Some((parent, metadata)) = parent.and_then(|dir| {
+        let metadata = std::fs::metadata(&dir).ok()?;
+        Some((dir, metadata))
+    }) else {
+        return Ok(());
+    };
+    private_dir(&metadata).map_err(|refused| {
+        Error::usage(
+            format!(
+                "the directory {} {}, so hipc does not create the sandbox owner key in it",
+                phrase::quote(parent.display()),
+                refused.why()
+            ),
+            format!(
+                "run `chmod go-w {}`, or pass `--owner-key-file <path>` to name an Ed25519 key \
+                 file elsewhere",
+                phrase::shell_word(&parent.to_string_lossy())
+            ),
+        )
+    })
 }
 
 fn build_create_request(args: &SandboxCreate, owner_pk_hex: &str, action: &str) -> Request {
@@ -959,6 +1009,7 @@ fn start_sandbox(ctx: &Context<'_>, args: &SandboxStart) -> Result<Printed> {
     if args.no_wait {
         return Ok(Printed::Document(started));
     }
+    check_document_names(&started, id).map_err(|err| err.after_write(started.clone()))?;
     let timeout = Duration::from_secs(args.wait_timeout.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS));
     let ready_doc = wait_for_ready(ctx, &client, started, timeout)?;
     Ok(Printed::Document(ready_doc))
@@ -1000,10 +1051,12 @@ pub(super) fn map_sandbox_error(ctx: &Context<'_>, error: Error) -> Error {
     } else if error.code() == Code::PaymentRequired && slug.is("compute_runway") {
         balance_hint(error)
     } else if error.code() == Code::RateLimited && slug.is("trial_daily_account_limit") {
-        // A daily quota, not a burst limit: a retry within the day meets the same refusal.
+        // A quota over a rolling 24 hours, not a burst limit: a retry soon meets the same
+        // refusal. A launch that failed counts, and the list shows it too.
         error.not_retryable().with_hint(
-            "the promo-trial daily sandbox launch limit is reached; add funds to the balance in \
-             the console to launch more today, or launch again after midnight UTC",
+            "the promo-trial sandbox launch limit, 3 in any 24 hours, is reached; add funds to the \
+             balance in the console to launch more now, or launch again 24 hours after the oldest \
+             of the last 3 launches (`created_at` in `hipc sandbox list`)",
         )
     } else {
         error
@@ -1321,7 +1374,11 @@ mod tests {
         assert_eq!(mapped_trial.code(), Code::RateLimited);
         assert!(!mapped_trial.is_retryable());
         let trial_hint = mapped_trial.hint().unwrap();
-        assert!(trial_hint.contains("daily sandbox launch limit"));
+        assert!(
+            trial_hint.contains("24 hours after the oldest"),
+            "{trial_hint}"
+        );
+        assert!(!trial_hint.contains("midnight"), "{trial_hint}");
         assert!(!trial_hint.contains("wait a minute"));
         let burst = Error::new(Failure::RateLimited, "slow down")
             .with_details(json!({"code": "throttled"}));
@@ -2977,7 +3034,7 @@ mod tests {
         let verify_args = SandboxVerifyReceipt {
             receipt_file: rcpt_file,
             expected_measurement: Some(hex_lower(&att_env.measurement)),
-            expected_owner_pk: Some(owner.public_key_hex()),
+            expected_owner_pk: owner.public_key_hex(),
         };
         assert!(receipt::verify_cmd_with_roots(&ctx_dry, &verify_args, &att_env.roots).is_ok());
         let v_json = printed_doc(

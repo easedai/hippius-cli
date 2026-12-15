@@ -13,6 +13,7 @@ pub mod receipt;
 pub mod ws_tunnel;
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
@@ -64,6 +65,9 @@ pub const DEFAULT_AGENT_PORT: u16 = 8443;
 
 /// Domain tag bound into the sandbox guest SEV-SNP `REPORT_DATA` (`SHA-512`).
 pub const SANDBOX_REPORT_DATA_DOMAIN: &[u8] = b"HIPPIUS_SANDBOX_AGENT_V1";
+
+/// The variable that names the `dm-verity.root` digests to accept.
+const VERITY_ROOTS_VARIABLE: &str = "HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS";
 
 const POLICY_MIGRATE_MA_BIT: u64 = 1 << 18;
 const POLICY_DEBUG_BIT: u64 = 1 << 19;
@@ -436,30 +440,43 @@ pub struct SandboxAttestationPolicy {
 }
 
 impl SandboxAttestationPolicy {
-    /// Builds a policy reading `HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS` (comma-separated 64-char
-    /// lowercase hex digests) when set and non-empty.
+    /// Builds a policy from `HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS` (comma-separated 64-char
+    /// lowercase hex digests), or one that names no root when the variable is unset.
     ///
     /// # Errors
     ///
-    /// Returns a [`Failure::Validation`] error if `HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS` contains
-    /// an entry that is not 64 lowercase hex digits.
+    /// Returns a `usage` error if the variable is set but not UTF-8, holds an entry that is not
+    /// 64 lowercase hex digits, or holds no entry at all: a caller who set it wants the check.
     pub fn from_env() -> Result<Self> {
-        let Ok(raw) = std::env::var("HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS") else {
-            return Ok(Self::default());
-        };
-        Self::parse_allowed_verity_roots(&raw)
+        std::env::var_os(VERITY_ROOTS_VARIABLE).map_or_else(
+            || Ok(Self::default()),
+            |raw| Self::parse_allowed_verity_roots(&raw),
+        )
     }
 
-    fn parse_allowed_verity_roots(raw: &str) -> Result<Self> {
+    fn parse_allowed_verity_roots(raw: &OsStr) -> Result<Self> {
+        let malformed = || {
+            Error::usage(
+                format!(
+                    "`{VERITY_ROOTS_VARIABLE}` must hold one or more comma-separated 64-character \
+                     lowercase hex digests"
+                ),
+                format!(
+                    "set `{VERITY_ROOTS_VARIABLE}` to the `dm-verity.root` digests to accept, or \
+                     unset it to accept any"
+                ),
+            )
+        };
         let mut roots = Vec::new();
+        let raw = raw.to_str().ok_or_else(malformed)?;
         for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             if decode_hex32_lower(item).is_none() {
-                return Err(attestation_err(
-                    "`HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS` must hold comma-separated 64-char \
-                     lowercase hex digests",
-                ));
+                return Err(malformed());
             }
             roots.push(item.to_owned());
+        }
+        if roots.is_empty() {
+            return Err(malformed());
         }
         Ok(Self {
             expected_measurement_hex: None,
@@ -1344,11 +1361,7 @@ impl<'a> SandboxAgentClient<'a> {
         if !(200..300).contains(&resp.status) {
             return Err(agent_http_error(resp.status, &resp.body));
         }
-        if resp
-            .content_type
-            .as_deref()
-            .is_some_and(|ct| ct.starts_with("application/octet-stream"))
-        {
+        if resp.content_type.as_deref().is_some_and(is_raw_bytes) {
             return Ok(resp.body);
         }
         let doc: Value = serde_json::from_slice(&resp.body).map_err(|err| {
@@ -1665,11 +1678,35 @@ fn read_http_response(
         }
         body.extend_from_slice(&buf[..n]);
     }
+    if reader.end == Some(BodyEnd::CutShort)
+        && !ends_by_itself(head.status, head.content_type.as_deref(), &body)
+    {
+        return Err(Error::new(
+            Failure::Unavailable,
+            "the sandbox agent connection ended without a close, so its response may be incomplete",
+        ));
+    }
     Ok(HttpResponse {
         status: head.status,
         content_type: head.content_type,
         body,
     })
+}
+
+/// Whether an answer with no framing of its own is whole though the connection ended without a
+/// TLS `close_notify`: an error, whose status is the answer; a `204`, which has no body; or a
+/// JSON object, which does not parse when it is cut. Any other body, such as the raw bytes of a
+/// file, looks the same cut or whole.
+fn ends_by_itself(status: u16, content_type: Option<&str>, body: &[u8]) -> bool {
+    !(200..300).contains(&status)
+        || status == 204
+        || (!content_type.is_some_and(is_raw_bytes)
+            && serde_json::from_slice::<serde_json::Map<String, Value>>(body).is_ok())
+}
+
+/// Whether `content_type` (in lower case) marks a body as a file's raw bytes.
+fn is_raw_bytes(content_type: &str) -> bool {
+    content_type.starts_with("application/octet-stream")
 }
 
 fn read_ndjson_exec(
@@ -1855,7 +1892,17 @@ struct HttpBodyReader<'a> {
     buf: Vec<u8>,
     chunk_rem: usize,
     chunk_expect_crlf: bool,
-    eof: bool,
+    end: Option<BodyEnd>,
+}
+
+/// How a body ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyEnd {
+    /// Its framing said so, or the peer closed the TLS session.
+    Clean,
+    /// The connection ended without a TLS `close_notify`. A body with `Content-Length` or
+    /// chunked framing refuses that, so only a close-delimited one is read to this end.
+    CutShort,
 }
 
 impl<'a> HttpBodyReader<'a> {
@@ -1874,12 +1921,12 @@ impl<'a> HttpBodyReader<'a> {
             buf: leftover,
             chunk_rem: 0,
             chunk_expect_crlf: false,
-            eof: false,
+            end: None,
         }
     }
 
     fn read_chunk(&mut self, out: &mut [u8]) -> Result<usize> {
-        if self.eof {
+        if self.end.is_some() {
             return Ok(0);
         }
         if self.chunked {
@@ -1887,7 +1934,7 @@ impl<'a> HttpBodyReader<'a> {
         }
         if let Some(rem) = self.remaining_fixed {
             if rem == 0 {
-                self.eof = true;
+                self.end = Some(BodyEnd::Clean);
                 return Ok(0);
             }
             if self.buf.is_empty() && self.fill_raw(out.len().min(rem))? == 0 {
@@ -1903,7 +1950,7 @@ impl<'a> HttpBodyReader<'a> {
             return Ok(take);
         }
         if self.buf.is_empty() && self.fill_raw(out.len())? == 0 {
-            self.eof = true;
+            self.end.get_or_insert(BodyEnd::Clean);
             return Ok(0);
         }
         let take = self.buf.len().min(out.len());
@@ -1966,7 +2013,7 @@ impl<'a> HttpBodyReader<'a> {
                 .map_err(|_| Error::internal("invalid hex chunk size from agent"))?;
             self.buf.drain(..crlf + 2);
             if size == 0 {
-                self.eof = true;
+                self.end = Some(BodyEnd::Clean);
                 return Ok(0);
             }
             self.chunk_rem = size;
@@ -1983,8 +2030,11 @@ impl<'a> HttpBodyReader<'a> {
                 self.buf.extend_from_slice(&tmp[..n]);
                 Ok(n)
             }
-            // rustls returns UnexpectedEof if peer closes TCP without TLS close_notify after body
-            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => Ok(0),
+            // rustls returns UnexpectedEof when the peer closes TCP without TLS close_notify.
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                self.end = Some(BodyEnd::CutShort);
+                Ok(0)
+            }
             Err(err) => Err(map_stream_io_err(err)),
         }
     }

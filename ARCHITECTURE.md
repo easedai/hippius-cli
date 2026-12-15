@@ -404,6 +404,10 @@ and `--debug` lines go to stderr through `context`.
   is compiled only with debug assertions, so a release build ignores it; the release-build
   action fails a release binary that holds the name, and `tests/scripts` checks that step
   against the debug binary and checks that the release profile keeps debug assertions off.
+- **Browser opener**: a debug build starts the program `HIPC_TEST_BROWSER_OPENER` names in
+  place of the system's (`commands/auth/device.rs`), so no test opens a browser on macOS,
+  where the opener is `/usr/bin/open` and not looked up on `PATH`. It is compiled only with
+  debug assertions, as the poll interval is.
 - **Scripts**: `crates/hippius-cli/tests/scripts/` runs the shell scripts in `scripts/` and
   the release workflow's guards against local files and a local server.
 - **Coverage** is a gate: 100% of lines under `src/` and `build.rs`, and a ratchet on

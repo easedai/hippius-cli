@@ -570,6 +570,163 @@ fn ws_byte_stream_streams_binary_acks_256k_handles_control_frames_and_heartbeats
     handle.join().unwrap();
 }
 
+/// Accepts one WebSocket upgrade on `io`, sends `ready`, and answers one frame with `reply`.
+fn serve_one_tunnel(io: &mut (impl Read + Write), reply: &[u8]) {
+    let (_line, key) = read_client_upgrade_and_extract_key(io);
+    let accept = compute_ws_accept(&key);
+    let resp = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    io.write_all(resp.as_bytes()).unwrap();
+    io.write_all(&encode_server_frame(OPCODE_TEXT, br#"{"type":"ready"}"#))
+        .unwrap();
+    let _frame = read_masked_client_frame(io);
+    io.write_all(&encode_server_frame(OPCODE_BINARY, reply))
+        .unwrap();
+    io.write_all(&encode_server_frame(OPCODE_CLOSE, b""))
+        .unwrap();
+    io.flush().unwrap();
+}
+
+/// Reads a `CONNECT` head, up to its blank line and not a byte more.
+fn read_connect(io: &mut impl Read) -> String {
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        io.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    String::from_utf8(head).unwrap()
+}
+
+fn config_trusting(ca_der: &[u8], proxy: Option<ureq::Proxy>) -> ureq::config::Config {
+    ureq::config::Config::builder()
+        .proxy(proxy)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::Specific(Arc::new(vec![
+                    ureq::tls::Certificate::from_der(ca_der).to_owned(),
+                ])))
+                .build(),
+        )
+        .build()
+}
+
+fn connect_wss(url: &str, config: &ureq::config::Config) -> Result<WsByteStream> {
+    WsByteStream::connect_with_config(
+        (url, "tkt_proxy", Some("https://localhost")),
+        Instant::now() + Duration::from_secs(5),
+        config,
+        Duration::from_secs(25),
+    )
+}
+
+fn exchange(mut ws: WsByteStream) -> Vec<u8> {
+    ws.write_all(b"ping").unwrap();
+    let mut out = Vec::new();
+    ws.read_to_end(&mut out).unwrap();
+    out
+}
+
+#[test]
+fn a_wss_tunnel_goes_through_the_proxy_with_its_credentials_and_tls() {
+    let (ca_der, server_cfg) = synthetic_localhost_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // The proxy serves the tunnel itself, so the test needs no second hop. Nothing listens on the
+    // port in the URL, so only a client that leaves the host to the proxy gets this far.
+    let proxy = std::thread::spawn(move || {
+        let (mut plain, _) = listener.accept().unwrap();
+        let head = read_connect(&mut plain);
+        plain
+            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            .unwrap();
+        let inner = ServerConnection::new(Arc::clone(&server_cfg)).unwrap();
+        serve_one_tunnel(&mut StreamOwned::new(inner, plain), b"over-http-proxy");
+
+        let (sock, _) = listener.accept().unwrap();
+        let outer = ServerConnection::new(Arc::clone(&server_cfg)).unwrap();
+        let mut tls = StreamOwned::new(outer, sock);
+        read_connect(&mut tls);
+        tls.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        let inner = ServerConnection::new(server_cfg).unwrap();
+        serve_one_tunnel(&mut StreamOwned::new(inner, tls), b"over-https-proxy");
+        head
+    });
+    let url = "wss://localhost:9443/ws/tunnel";
+
+    let http = ureq::Proxy::new(&format!("http://user:pass@127.0.0.1:{port}")).unwrap();
+    let ws = connect_wss(url, &config_trusting(&ca_der, Some(http))).unwrap();
+    assert_eq!(exchange(ws), b"over-http-proxy");
+    let https = ureq::Proxy::new(&format!("https://localhost:{port}")).unwrap();
+    let ws = connect_wss(url, &config_trusting(&ca_der, Some(https))).unwrap();
+    assert_eq!(exchange(ws), b"over-https-proxy");
+
+    let head = proxy.join().unwrap();
+    assert!(
+        head.starts_with("CONNECT localhost:9443 HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("Basic dXNlcjpwYXNz\r\n"), "{head}");
+}
+
+#[test]
+fn a_wss_tunnel_skips_the_proxy_for_a_no_proxy_host_and_reports_a_proxy_that_fails() {
+    let (ca_der, server_cfg) = synthetic_localhost_tls();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let server = std::thread::spawn(move || {
+        let (sock, _) = listener.accept().unwrap();
+        let conn = ServerConnection::new(server_cfg).unwrap();
+        serve_one_tunnel(&mut StreamOwned::new(conn, sock), b"direct");
+        // The proxy that refuses, then the one that never answers.
+        let (mut refusing, _) = listener.accept().unwrap();
+        read_connect(&mut refusing);
+        refusing
+            .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+            .unwrap();
+        let (silent, _) = listener.accept().unwrap();
+        silent
+    });
+
+    let exempt = ureq::Proxy::builder(ureq::ProxyProtocol::Http)
+        .host("127.0.0.1")
+        .port(closed_port)
+        .no_proxy("localhost")
+        .build()
+        .unwrap();
+    let url = format!("wss://localhost:{port}/ws/tunnel");
+    let ws = connect_wss(&url, &config_trusting(&ca_der, Some(exempt))).unwrap();
+    assert_eq!(exchange(ws), b"direct");
+
+    let through = |port: u16| {
+        let proxy = ureq::Proxy::new(&format!("http://user:pa55@127.0.0.1:{port}")).unwrap();
+        config_trusting(&ca_der, Some(proxy))
+    };
+    let refused = connect_wss(&url, &through(port)).unwrap_err();
+    assert_eq!(refused.code(), Code::Unavailable);
+    assert!(refused.message().contains("403"), "{}", refused.message());
+    assert!(refused.hint().unwrap().contains("NO_PROXY"));
+    let stalled = WsByteStream::connect_with_config(
+        (&url, "tkt_proxy", None),
+        Instant::now() + Duration::from_millis(200),
+        &through(port),
+        Duration::from_secs(25),
+    )
+    .unwrap_err();
+    assert_eq!(stalled.code(), Code::Timeout);
+    let unreachable = connect_wss(&url, &through(closed_port)).unwrap_err();
+    assert_eq!(unreachable.code(), Code::Unavailable);
+    assert!(unreachable.message().contains("the proxy `127.0.0.1`"));
+    for error in [&refused, &stalled, &unreachable] {
+        assert!(!error.message().contains("pa55"), "{}", error.message());
+    }
+    drop(server.join().unwrap());
+}
+
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1097,21 +1254,16 @@ fn timeout_and_transport_helper_error_branches_are_covered() {
     let cfg = ureq::config::Config::default();
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let s1 = TcpStream::connect(addr).unwrap();
-    let mut raw_t = RawTcpTransport {
-        sock: s1.try_clone().unwrap(),
-        buffers: LazyBuffers::new(64, 64),
-    };
+    let mut raw_t = RawTcpTransport::new(s1);
     assert!(raw_t.is_open());
-    let bad_uri_err = wrap_ureq_rustls(s1.try_clone().unwrap(), addr, "not a uri", &cfg)
-        .err()
-        .unwrap();
-    assert_eq!(bad_uri_err.code(), Code::Validation);
-    let plain_err = wrap_ureq_rustls(s1, addr, "http://127.0.0.1/", &cfg)
+    assert_eq!(tls_uri("not a uri").unwrap_err().code(), Code::Validation);
+    let plain_uri = tls_uri("http://127.0.0.1/").unwrap();
+    let plain_err = wrap_ureq_rustls(raw_t.boxed(), &plain_uri, &cfg)
         .err()
         .unwrap();
     assert_eq!(plain_err.code(), Code::Unavailable);
 
-    let uri: ureq::http::Uri = "https://localhost/".try_into().unwrap();
+    let uri = tls_uri("https://localhost/").unwrap();
     let resolver = DefaultResolver::default();
     let addrs = ResolvedSocketAddrs::from_fn(|_| addr);
     let details = ConnectionDetails {
@@ -1169,14 +1321,14 @@ fn multi_addr_dial_falls_back_from_closed_to_listening_address() {
     let accept_handle = std::thread::spawn(move || {
         let (_sock, _) = live_listener.accept().unwrap();
     });
-    let (sock, connected_addr) = connect_first_reachable(
+    let sock = connect_first_reachable(
         &[dead_addr, live_addr],
         Instant::now() + Duration::from_secs(2),
         "localhost",
     )
     .unwrap();
+    assert_eq!(sock.peer_addr().unwrap(), live_addr);
     drop(sock);
-    assert_eq!(connected_addr, live_addr);
     accept_handle.join().unwrap();
     assert_eq!(
         connect_first_reachable(
