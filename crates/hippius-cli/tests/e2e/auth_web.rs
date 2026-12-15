@@ -1016,6 +1016,34 @@ fn an_approval_address_on_another_host_is_refused() {
     assert_eq!(server.requests().len(), 1);
 }
 
+/// An approval address that is not a plain web address (another scheme, a query string, a
+/// control byte) is not shown, and nothing is polled.
+#[test]
+fn an_approval_address_that_is_not_a_plain_web_address_is_refused() {
+    for address in [
+        "javascript:alert(1)",
+        "ftp://console.hippius.com/auth/device",
+        "https://console.hippius.com/auth/device?next=https://example.com",
+        "https://console.hippius.com/auth\u{1b}[2J/device",
+    ] {
+        let server = Server::start(vec![route_of(
+            &auth::DEVICE_START,
+            [],
+            Reply::json(200, &start_json(address, 600, 5)),
+        )]);
+        let home = Home::new();
+        let error = Hipc::tokenless(&home, &server)
+            .run(&["auth", "login", "--web", "--no-browser", "--yes"])
+            .fails(1, "internal");
+        assert_eq!(
+            error["message"],
+            "cannot start the browser sign-in: the API answered with an unsafe `verification_uri`",
+            "{address}"
+        );
+        assert_eq!(server.requests().len(), 1, "{address}");
+    }
+}
+
 /// A flag only the browser sign-in takes starts it without `--web`, also where nobody can be
 /// asked, and `--name` is `--label`. `--paste` asks for a token at a terminal only.
 #[test]
