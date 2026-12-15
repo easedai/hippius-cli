@@ -602,7 +602,7 @@ fn assert_uuid(id: &str) {
 
 /// A person reads a ticket, so a subject or a message that holds an API token is refused
 /// before anything is sent, a dry run and `--yes` included: `HIPPIUS_TOKEN`, or the token of
-/// any profile in the config file, as it is, quoted, or percent-encoded. The refusal never
+/// any profile in the config file, as it is, quoted, percent-encoded, or behind `\u` escapes. The refusal never
 /// quotes the text.
 #[test]
 fn a_ticket_text_that_holds_a_token_is_usage_and_sends_nothing() {
@@ -624,6 +624,11 @@ fn a_ticket_text_that_holds_a_token_is_usage_and_sends_nothing() {
         "tok%2fstored%2b0123%60456789%3d".to_owned(),
         r"tok/stored+0123\u{60}456789=".to_owned(),
         "see tok_padded_0123456789".to_owned(),
+        // Escapes of characters no encoder has to escape, as some logs write them.
+        "GET /?t=tok%5Fpadded%5f0123456789".to_owned(),
+        r"tok\u005fpadded\u005F0123456789".to_owned(),
+        "tok%5Fpadded%5F01234\n56789".to_owned(),
+        "tok%5\nFpadded%5F0123456789".to_owned(),
     ];
     for text in &texts {
         let file = body_file(&home, text);
@@ -734,6 +739,8 @@ fn a_ticket_text_with_a_split_token_or_an_access_key_is_refused() {
     }
     for text in [
         format!("my key is {}", crate::common::SEED_PHRASES[0]),
+        words.join("%2C"),
+        words.join(r"\n"),
         numbered,
         words.join(", "),
         words.join("\n").to_uppercase(),
