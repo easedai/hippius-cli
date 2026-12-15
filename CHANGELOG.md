@@ -32,6 +32,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versio
 - A `hipc sandbox` command that reads a sandbox before it acts (`exec`, `cp`, `ls`, `rm`, `jobs`, `forward`, `convert-to-vm`, and the wait of `start`) exits 1 `internal` when the API answers with the document of another sandbox or with no `sandbox_id`, as the wait of `hipc sandbox create` already did.
 - A file read from a sandbox whose answer has no length and whose connection ends without a TLS close exits 1 `unavailable` instead of passing for the whole file. An answer that shows its own end (a JSON document, the `done` event of a command) is accepted as before.
 - The hint of the promo-trial launch limit (`429`, `trial_daily_account_limit`) of `hipc sandbox create` says that a launch frees up 24 hours after the oldest of the last 3, whose `created_at` `hipc sandbox list` shows; it said after midnight UTC, but the limit is 3 launches in any 24 hours ([#208](https://github.com/thenervelab/hippius-cli/issues/208)).
+
 ## [0.28.0] - 2026-12-15
 
 ### Added
