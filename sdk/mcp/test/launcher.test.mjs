@@ -37,7 +37,7 @@ test("parseSemver, compareSemver, and signalToExitCode handle versions and POSIX
   assert.deepEqual(parseSemver("v0.28.1"), [0, 28, 1]);
   assert.equal(parseSemver("hipc 0.28.0"), null, "the old binary prefix is not accepted");
   assert.equal(parseSemver("0.28.0-rc1"), null);
-  assert.equal(compareSemver("0.28.0", MIN_CLI_VERSION), 0);
+  assert.equal(compareSemver("0.29.0", MIN_CLI_VERSION), 0);
   assert.equal(compareSemver("0.27.1", "0.28.0"), -1);
   assert.equal(compareSemver("0.29.0", "0.28.0"), 1);
   assert.equal(signalToExitCode("SIGINT"), 130);
@@ -274,7 +274,7 @@ test("runMcp delegates to staged private copy of HIPPIUS_BIN mcp and cleans up s
     const okBin = path.join(dir, "hippius");
     writeFileSync(
       okBin,
-      '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "hippius 0.28.0"; exit 0; fi\nif [ "$1" = "mcp" ] && [ "$2" = "--read-only" ]; then exit 0; fi\nexit 3\n',
+      `#!/bin/sh\nif [ "$1" = "--version" ]; then echo "hippius ${MIN_CLI_VERSION}"; exit 0; fi\nif [ "$1" = "mcp" ] && [ "$2" = "--read-only" ]; then exit 0; fi\nexit 3\n`,
       { mode: 0o700 }
     );
     process.env.HIPPIUS_BIN = okBin;
