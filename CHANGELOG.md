@@ -21,9 +21,6 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versio
 - `hipc sandbox cp` gives every downloaded file mode 0600; one over 16 MiB kept its executable bit.
 - `hipc sandbox jobs` and `hipc sandbox exec --detach` use `/tmp/.hippius-jobs` in the sandbox only when it is a directory, not a symlink, with mode 0700 and owned by the user the commands run as, which is how every release makes it, and fail with `validation` otherwise. `hipc sandbox jobs list` lists only names that are job ids.
 - The Python and TypeScript sandbox SDKs pass `env` values to `hipc` in a mode-0600 `--env-file` that is removed when `hipc` ends, instead of as `--env` arguments, so `env` needs a `hipc` newer than 0.28.0. `hippius_cli_run` of `hipc mcp` does the same with the `--env` values of `sandbox create` and `sandbox exec`.
-
-### Changed
-
 - The check of support ticket text (`hipc support tickets create` and `reply`, an attachment, and `hipc api` writes under `/api/support/`) also reads the text with its `%XX` and `\uXXXX` escapes decoded once, so an API token or an access key copied from a logged URL or a JSON line is refused with `usage` as the plain one is.
 - The docs install the Python SDK from the release tag (`hippius-cli.git@v0.28.0#subdirectory=sdk/python`) and the source install (`--tag v0.28.0`) instead of the newest commit, and a test keeps the tag at the version of the release.
 - `hipc auth login --web`:
