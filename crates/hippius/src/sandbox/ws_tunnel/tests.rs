@@ -1796,3 +1796,15 @@ fn pump_stdio_covers_heartbeat_eof_drain_broken_pipe_and_all_close_and_error_fra
         h.join().unwrap();
     }
 }
+
+#[test]
+fn only_a_wss_tunnel_reads_the_proxy_variables() {
+    let proxy = || Ok(ureq::Proxy::new("http://127.0.0.1:3128").ok());
+    let refused = || Err(Error::usage("not a proxy", "unset it"));
+    let wss = tunnel_config("wss://api.hippius.com/tunnel", proxy).unwrap();
+    assert!(wss.proxy().is_some());
+    assert!(tunnel_config("wss://api.hippius.com/tunnel", refused).is_err());
+    for plain in ["ws://127.0.0.1:8000/tunnel", "WS://localhost/tunnel"] {
+        assert!(tunnel_config(plain, refused).unwrap().proxy().is_none());
+    }
+}

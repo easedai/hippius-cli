@@ -1,6 +1,6 @@
 # @hippius/sandbox (Official TypeScript SDK)
 
-Typed, zero-dependency TypeScript/Node.js client for Hippius Confidential Sandboxes, wrapping the `hipc` binary so every command, background job, file transfer, and execution receipt automatically verifies the sandbox's AMD SEV-SNP hardware attestation chain (`ARK -> ASK -> VCEK -> report`) and communicates end-to-end encrypted over pinned TLS 1.3 Ed25519 RA-TLS mTLS.
+Typed, zero-dependency TypeScript/Node.js client for Hippius Confidential Sandboxes, wrapping the `hipc` binary so every command, background job, and file transfer automatically verifies the sandbox's AMD SEV-SNP hardware attestation chain (`ARK -> ASK -> VCEK -> report`) and communicates end-to-end encrypted over pinned TLS 1.3 Ed25519 RA-TLS mTLS. An execution receipt is the sandbox owner's signed statement of a command and its result.
 
 ## Prerequisites
 

@@ -38,7 +38,7 @@ hipc --version
 
 - **Accounts, Projects & Billing** — device-code & token login (`hipc auth login`), projects, RBAC teams, credit balances, Stripe / TAO / Gamma / x402 top-ups (`hipc account`, `hipc billing`).
 - **Object Storage (S3) & Hub** — S3-compatible buckets and scoped tokens (`hipc s3`), OCI & model registry namespaces (`hipc hub`).
-- **Confidential Sandboxes (AMD SEV-SNP)** — hardware-attested code execution (`hipc sandbox create`, `exec`, `cp`, `jobs`, `forward`, `--persistent` `stop`/`start`, `verify-receipt`, and lossless `hipc sandbox convert-to-vm`).
+- **Confidential Sandboxes (AMD SEV-SNP)** — hardware-attested code execution (`hipc sandbox create`, `exec`, `cp`, `jobs`, `forward`, `--persistent` `stop`/`start`, owner-signed receipts with `verify-receipt`, and lossless `hipc sandbox convert-to-vm`).
 - **Confidential VMs & Sealed Self-Custody (`--sealed`)** — AMD SEV-SNP VMs, customer-held Zero-KBS LUKS2 disk keys (`hipc compute seal`, `hipc compute vms create --sealed`, `hipc compute vms unlock`, `hipc compute backups export`), and zero-install OpenSSH (`hipc compute vms ssh`).
 - **Managed Kubernetes, PostgreSQL, App Engine, Runners, CDN/WAF & Authoritative DNS** — `hipc compute kubernetes`, `databases`, `app-engine`, `runners`, `hipc cdn`, `hipc dns`.
 
