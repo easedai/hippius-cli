@@ -13,7 +13,7 @@ The retired IPFS SDK (`hippius` 0.2.x on PyPI) also installed a command named `h
 ```sh
 # into ~/.local/bin, no root, verifies the release's cosign signature when cosign >= 3.0 is on
 # PATH (falls back with a warning to SHA-256 verification when cosign is not installed unless
-# HIPC_INSTALL_REQUIRE_COSIGN=1 is set; HIPC_INSTALL_SKIP_SIGNATURE=1 skips signature checks)
+# HIPPIUS_INSTALL_REQUIRE_COSIGN=1 is set; HIPPIUS_INSTALL_SKIP_SIGNATURE=1 skips signature checks)
 curl -q --proto '=https' --tlsv1.2 -fsSL https://github.com/thenervelab/hippius-cli/releases/latest/download/install.sh | sh
 ```
 
@@ -21,10 +21,10 @@ Or with Homebrew:
 
 ```sh
 brew trust thenervelab/tap
-brew install thenervelab/tap/hipc
+brew install thenervelab/tap/hippius
 ```
 
-- Homebrew: version 6.0.0 and later load a formula from a third-party tap only once the tap or the formula is trusted. Installing by the full name trusts that formula, but a command that names it by its short name, such as `brew upgrade hipc`, is refused until then, so the `brew trust` line trusts the whole tap. Homebrew before 6.0.0 does not need it, and one before 5.1.15 answers it with `Unknown command: brew trust`, which is harmless: the install line still runs. Each release updates the formula, and `brew upgrade hipc` installs it.
+- Homebrew: version 6.0.0 and later load a formula from a third-party tap only once the tap or the formula is trusted. Installing by the full name trusts that formula, but a command that names it by its short name, such as `brew upgrade hippius`, is refused until then, so the `brew trust` line trusts the whole tap. Homebrew before 6.0.0 does not need it, and one before 5.1.15 answers it with `Unknown command: brew trust`, which is harmless: the install line still runs. Each release updates the formula, and `brew upgrade hippius` installs it.
 - Python SDK (`hippius-sandbox`, wraps `hippius`): `pip install "git+https://github.com/thenervelab/hippius-cli.git#subdirectory=sdk/python"`.
 - PyPI (`hippius`, native binary wheels for macOS Apple silicon/Intel and static Linux x86_64/aarch64): `pip install --upgrade hippius`, `uv tool install hippius`, or `pipx install hippius`. It installs the `hippius` command and replaces the retired 0.2.x IPFS SDK.
 

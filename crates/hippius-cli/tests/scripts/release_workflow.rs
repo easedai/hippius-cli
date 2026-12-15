@@ -519,7 +519,7 @@ fn the_action_remaps_the_build_paths_for_the_rest_of_the_job() {
             .args(["-e", "-c", remap])
             .env_clear()
             .env("GITHUB_ENV", &env_file)
-            .env("GITHUB_WORKSPACE", "/runner/work/hipc")
+            .env("GITHUB_WORKSPACE", "/runner/work/hippius")
             .env("HOME", "/home/runner");
         if let Some(cargo_home) = cargo_home {
             command.env("CARGO_HOME", cargo_home);
@@ -531,7 +531,7 @@ fn the_action_remaps_the_build_paths_for_the_rest_of_the_job() {
         assert_eq!(
             std::fs::read_to_string(&env_file).expect("the step writes GITHUB_ENV"),
             format!(
-                "RUSTFLAGS=--remap-path-prefix=/runner/work/hipc=/build \
+                "RUSTFLAGS=--remap-path-prefix=/runner/work/hippius=/build \
                  --remap-path-prefix={cargo}=/cargo\n\
                  CC_x86_64_unknown_linux_musl=musl-gcc\n\
                  CC_aarch64_unknown_linux_musl=musl-gcc\n"
@@ -553,13 +553,13 @@ fn the_release_packs_with_the_package_script() {
         package
             .lines()
             .any(|line| line.trim()
-                == r#"scripts/package.sh "target/${TARGET}/release/hipc" "dist/hipc-${TARGET}.tar.gz""#),
+                == r#"scripts/package.sh "target/${TARGET}/release/hippius" "dist/hippius-${TARGET}.tar.gz""#),
         "{package}"
     );
 }
 
 /// The action fails a release binary that holds `HIPPIUS_TEST_POLL_INTERVAL_MS`, the test suite's
-/// poll interval, which only a build with debug assertions compiles in. The debug `hipc` this
+/// poll interval, which only a build with debug assertions compiles in. The debug `hippius` this
 /// suite runs holds it, so the check is shown to find the name in a real build; a binary
 /// without it passes, and a missing binary fails. The release profile leaves debug assertions
 /// off, so the build the action makes does not hold it.
@@ -579,7 +579,7 @@ fn the_action_refuses_a_release_binary_that_reads_the_test_poll_interval() {
         let release = dir.path().join("target/x86_64-unknown-linux-musl/release");
         std::fs::create_dir_all(&release).expect("create the release directory");
         if let Some(binary) = binary {
-            std::os::unix::fs::symlink(binary, release.join("hipc")).expect("link the binary");
+            std::os::unix::fs::symlink(binary, release.join("hippius")).expect("link the binary");
         }
 
         let out = Command::new("/bin/bash")

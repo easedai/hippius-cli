@@ -11,7 +11,7 @@ pip install --upgrade hippius
 # or with uv / pipx:
 uv tool install hippius
 # or with Homebrew:
-brew trust thenervelab/tap && brew install thenervelab/tap/hipc
+brew trust thenervelab/tap && brew install thenervelab/tap/hippius
 # or with the signed release installer:
 curl -q --proto '=https' --tlsv1.2 -fsSL https://github.com/thenervelab/hippius-cli/releases/latest/download/install.sh | sh
 ```

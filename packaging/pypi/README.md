@@ -25,7 +25,7 @@ Alternative channels (Sigstore-signed installer and Homebrew):
 ```sh
 curl -q --proto '=https' --tlsv1.2 -fsSL https://github.com/thenervelab/hippius-cli/releases/latest/download/install.sh | sh
 # or with Homebrew:
-brew trust thenervelab/tap && brew install thenervelab/tap/hipc
+brew trust thenervelab/tap && brew install thenervelab/tap/hippius
 ```
 
 Verify installation:
