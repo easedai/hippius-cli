@@ -184,6 +184,13 @@ mod tests {
         Typed::Line(Zeroizing::new(text.as_bytes().to_vec()))
     }
 
+    /// Dropping it where stdin is no terminal (as under a test run) flushes nothing and fails
+    /// nothing.
+    #[test]
+    fn discarding_typed_input_where_stdin_is_no_terminal_is_harmless() {
+        drop(DiscardTyped);
+    }
+
     #[test]
     fn enter_ends_the_line_and_what_follows_is_not_read() {
         assert_eq!(typed(b"t0ken\nmore"), line("t0ken"));
