@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-15
+
 ### Added
 
 - Daily per-bucket S3 storage usage and cost (`hippius s3 buckets usage [--from <DAY>] [--to <DAY>] [--bucket <BUCKET> | --bucket-id <UUID>] [--limit <1..=1000>] [--page-token <TOKEN> | --all]` and `hippius_s3_buckets` MCP action `"usage"`), reading `GET /api/objectstore/buckets/usage/` with account (`X-Hippius-Account`) and project (`X-Hippius-Project`) scoping, frozen daily metrics on closed UTC days (`final: true`, deleted buckets included), live usage on the current UTC day (`final: false`), and `--dry-run` preview support.
