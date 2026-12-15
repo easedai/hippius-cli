@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { rmSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -122,7 +123,8 @@ function parseHipcError(stderr, exitCode, stdout = "") {
 }
 
 // Runs `hipc sandbox create` or `exec` with the sandbox variables `sandboxEnv`, which go in a
-// mode-0600 `--env-file` in a new private directory, removed once `hipc` ended, and never on argv.
+// mode-0600 `--env-file` in a new private directory, removed once `hipc` ended or a
+// signal ends this process, and never on argv.
 async function runHipcWithEnvFile(options, args, sandboxEnv) {
   const entries = Object.entries(sandboxEnv ?? {}).map(([key, value]) => [key, String(value)]);
   if (entries.length === 0) {
@@ -130,12 +132,23 @@ async function runHipcWithEnvFile(options, args, sandboxEnv) {
   }
   // `mkdtemp` makes the directory with mode 0700.
   const privateDir = await mkdtemp(path.join(tmpdir(), "hippius-sandbox-"));
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+  const onSignal = (signal) => {
+    rmSync(privateDir, { recursive: true, force: true });
+    signals.forEach((name) => process.off(name, onSignal));
+    // With no other listener the signal ends the process, as it would without this one.
+    if (process.listenerCount(signal) === 0) {
+      process.kill(process.pid, signal);
+    }
+  };
+  signals.forEach((name) => process.on(name, onSignal));
   try {
     const file = path.join(privateDir, "env.json");
     await writeFile(file, JSON.stringify(Object.fromEntries(entries)), { flag: "wx", mode: 0o600 });
     // After `sandbox create` or `sandbox exec`, before any `--`.
     return await runHipc(options, [...args.slice(0, 2), `--env-file=${file}`, ...args.slice(2)]);
   } finally {
+    signals.forEach((name) => process.off(name, onSignal));
     await rm(privateDir, { recursive: true, force: true });
   }
 }

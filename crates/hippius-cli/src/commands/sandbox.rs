@@ -35,7 +35,7 @@ use crate::cli::{
     SandboxLs, SandboxRm, SandboxStart, SandboxStatusFilter, SandboxStop, SandboxTarget,
 };
 use crate::commands::compute::balance_hint;
-use crate::commands::files::private_dir;
+use crate::commands::files::{Unsafe, private_dir};
 use crate::commands::poll::{Schedule, Turn, Wait, poll_until};
 use crate::commands::{self, Printed, keyed_list, print_body, print_keyed_list, with_query};
 use crate::context::{Context, Gate, Write, WritePlan};
@@ -429,20 +429,24 @@ fn check_new_key_parent(home: Option<PathBuf>) -> Result<()> {
     }) else {
         return Ok(());
     };
-    private_dir(&metadata).map_err(|refused| {
-        Error::usage(
-            format!(
-                "the directory {} {}, so hipc does not create the sandbox owner key in it",
-                phrase::quote(parent.display()),
-                refused.why()
-            ),
-            format!(
-                "run `chmod go-w {}`, or pass `--owner-key-file <path>` to name an Ed25519 key \
-                 file elsewhere",
-                phrase::shell_word(&parent.to_string_lossy())
-            ),
-        )
-    })
+    private_dir(&metadata).map_err(|refused| key_parent_error(&parent, refused))
+}
+
+fn key_parent_error(parent: &Path, refused: Unsafe) -> Error {
+    let elsewhere = "`--owner-key-file <path>` to name an Ed25519 key file elsewhere";
+    // Only the owner can `chmod` a directory.
+    let hint = match refused {
+        Unsafe::Foreign => format!("pass {elsewhere}, or set `HOME` to your own home directory"),
+        Unsafe::Writable => {
+            let shown = phrase::shell_word(&parent.to_string_lossy());
+            format!("run `chmod go-w {shown}`, or pass {elsewhere}")
+        }
+    };
+    let (dir, why) = (phrase::quote(parent.display()), refused.why());
+    Error::usage(
+        format!("the directory {dir} {why}, so hipc does not create the sandbox owner key in it"),
+        hint,
+    )
 }
 
 fn build_create_request(args: &SandboxCreate, owner_pk_hex: &str, action: &str) -> Request {
@@ -1220,6 +1224,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_key_parent_is_told_to_chmod_only_by_its_owner() {
+        let dir = Path::new("/home/a b/.config");
+        let hint = |refused| key_parent_error(dir, refused).hint().unwrap().to_owned();
+        assert!(
+            hint(Unsafe::Writable).starts_with("run `chmod go-w '/home/a b/.config'`, or pass")
+        );
+        assert!(hint(Unsafe::Foreign).starts_with("pass `--owner-key-file <path>`"));
+    }
 
     fn test_ctx() -> (crate::cli::Cli, crate::output::Terminal, Vec<String>) {
         let cli = crate::cli::Cli::try_parse_from(["hipc", "version"]).unwrap();

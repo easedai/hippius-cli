@@ -2,7 +2,7 @@
 
 Official [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for [Hippius](https://hippius.com), giving coding and autonomous agents one unified toolset across:
 
-- **Confidential Sandboxes (AMD SEV-SNP)** — launch ephemeral or `--persistent` (`stop`/`start`) hardware-attested VMs (`nano` `1 vCPU / 2 GiB` `$0.020/hr`, `small` `1 vCPU / 4 GiB` `$0.039/hr`, `medium`, `large`), execute commands and background jobs over end-to-end TLS 1.3 Ed25519 RA-TLS mTLS, transfer files up to 512 MiB, verify offline SEV-SNP execution receipts, and promote sandboxes to full Confidential VMs (`convert-to-vm`).
+- **Confidential Sandboxes (AMD SEV-SNP)** — launch ephemeral or `--persistent` (`stop`/`start`) hardware-attested VMs (`nano` `1 vCPU / 2 GiB` `$0.020/hr`, `small` `1 vCPU / 4 GiB` `$0.039/hr`, `medium`, `large`), execute commands and background jobs over end-to-end TLS 1.3 Ed25519 RA-TLS mTLS, transfer files up to 512 MiB, verify owner-signed execution receipts offline, and promote sandboxes to full Confidential VMs (`convert-to-vm`).
 - **Confidential VMs & Sealed Self-Custody (`--sealed`)** — AMD SEV-SNP virtual machines, customer-held Zero-KBS LUKS2 disk keys, Managed Kubernetes, Managed PostgreSQL, App Engine, and GitHub Actions Runners.
 - **Object Storage (S3) & Hub Registry** — S3-compatible buckets, scoped credentials (written directly to mode-`0600` local files, never exposed in chat transcripts), and OCI / model registry namespaces.
 - **Authoritative DNS (`hippiusdns.com`) & CDN/WAF** — DNSSEC-signed zones, records, custom hostnames, and edge caching.

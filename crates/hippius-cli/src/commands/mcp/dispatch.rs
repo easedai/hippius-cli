@@ -1589,7 +1589,8 @@ impl Drop for EnvFile {
 
 /// `raw_args` with the `--env` values of a sandbox command moved to a mode-0600 `--env-file` in a
 /// new directory under `base`, so no value that may be secret is in argv (tenet 9).
-/// The file lasts as long as the returned [`EnvFile`]. Arguments that the command line refuses, or
+/// The file lasts as long as the returned [`EnvFile`]; a signal that ends the process leaves it.
+/// Arguments that the command line refuses, or
 /// that hold no `--env`, are returned as they are.
 pub(super) fn env_in_a_file(
     base: &Path,

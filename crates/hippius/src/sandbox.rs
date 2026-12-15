@@ -463,7 +463,7 @@ impl SandboxAttestationPolicy {
                 ),
                 format!(
                     "set `{VERITY_ROOTS_VARIABLE}` to the `dm-verity.root` digests to accept, or \
-                     unset it to accept any"
+                     unset it to leave the root out of the check"
                 ),
             )
         };

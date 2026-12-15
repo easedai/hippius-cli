@@ -562,6 +562,8 @@ fn write_answer(sock: &mut TcpStream, mut bytes: &[u8], deadline: Duration) {
             .and_then(|()| sock.write(bytes));
         match written {
             Ok(n) if n > 0 => bytes = &bytes[n..],
+            // A stopped and continued process gets this on a socket with a timeout (Linux).
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             _ => return,
         }
     }
@@ -656,6 +658,7 @@ fn read_inbound_request_with_limit(
                     pause = RAW_IDLE_TIMEOUT;
                 }
             }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) if is_raw_idle_eof(&err, !buf.is_empty(), may_be_http(&buf, http_plan)) => {
                 break;
             }
