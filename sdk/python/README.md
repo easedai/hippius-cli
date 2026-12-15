@@ -23,7 +23,7 @@ curl -q --proto '=https' --tlsv1.2 -fsSL https://github.com/thenervelab/hippius-
 Install `hippius-sandbox` directly from GitHub:
 
 ```sh
-pip install "git+https://github.com/thenervelab/hippius-cli.git#subdirectory=sdk/python"
+pip install "git+https://github.com/thenervelab/hippius-cli.git@v0.28.0#subdirectory=sdk/python"
 ```
 
 ## Quick Start

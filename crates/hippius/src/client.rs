@@ -2578,6 +2578,10 @@ fn transport_error_as(
     let error = Error::new(failure, message)
         .with_details(serde_json::json!({ "transport_error": error.to_string() }));
     let error = match kind {
+        Transport::MaybeSent => error.with_answer_lost(),
+        Transport::NotSent | Transport::Refused => error,
+    };
+    let error = match kind {
         Transport::Refused => error,
         // A write that may have been sent is `partial`, and not retryable: a retry could
         // do it twice. A read may be retried.
