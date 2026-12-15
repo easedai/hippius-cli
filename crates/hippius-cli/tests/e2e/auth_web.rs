@@ -107,8 +107,8 @@ fn web_login_polls_unauthenticated_stores_metadata_and_manual_login_clears_it() 
     assert!(run.stderr().contains("warning: `HIPPIUS_TOKEN` is set"));
     assert!(
         run.stderr().contains(
-            "warning: the token this sign-in replaced stays valid on the server until it is \
-             revoked or rotated at `https://console.hippius.com/dashboard/settings`\n"
+            "warning: this sign-in did not revoke the token it replaced; if that one is still \
+             valid, revoke it at `https://console.hippius.com/dashboard/settings`\n"
         ),
         "{}",
         run.stderr()
@@ -801,8 +801,8 @@ fn a_bare_login_at_a_terminal_signs_in_through_the_browser() {
     assert_eq!(requests[1].json(), json!({"device_code": DEV_CODE}));
 }
 
-/// What is typed while the browser sign-in waits is discarded before it exits, so the shell
-/// does not read it as a command: the next line read from the terminal is the one typed after.
+/// What is typed while the browser sign-in waits is discarded before it exits, so the next
+/// prompt starts empty: the next line read from the terminal is the one typed after.
 #[test]
 fn what_is_typed_while_the_sign_in_waits_is_discarded() {
     let approved = Arc::new(AtomicBool::new(false));
@@ -921,8 +921,42 @@ fn a_failure_after_a_lost_poll_answer_names_the_token_it_may_have_created() {
     }
 }
 
+/// A later answer that says the code is unused, or that the sign-in was denied, shows that no
+/// token was issued, so the failure changed nothing.
+#[test]
+fn a_failure_after_a_poll_that_shows_no_token_was_issued_changed_nothing() {
+    let refused = |error| Reply::json(400, &format!(r#"{{"error":"{error}"}}"#));
+    let lost = || Reply::json(502, "{}");
+    for (replies, code) in [
+        (vec![lost(), refused("access_denied")], "auth"),
+        (
+            vec![
+                lost(),
+                refused("authorization_pending"),
+                refused("expired_token"),
+            ],
+            "timeout",
+        ),
+    ] {
+        let home = Home::new();
+        let start = start_json("https://console.hippius.com/auth/device", 600, 5);
+        let server = Server::start(vec![
+            route_of(&auth::DEVICE_START, [], Reply::json(200, &start)),
+            route_each_of(&auth::DEVICE_POLL, [], replies),
+        ]);
+        let error = Hipc::tokenless(&home, &server)
+            .run(&["auth", "login", "--web", "--no-browser", "--yes"])
+            .fails_with_notes(1, code);
+        assert_eq!(error["side_effects"], "none", "{error}");
+        assert_eq!(
+            error["hint"],
+            "run `hipc auth login --web` to start a new browser sign-in"
+        );
+    }
+}
+
 /// A sign-in that replaces a token an earlier one stored names it by its `token_id`, in the
-/// `warnings` of the JSON document too: it is stored nowhere now, and still valid.
+/// `warnings` of the JSON document too: it is stored nowhere now, and may still be valid.
 #[test]
 fn a_sign_in_names_the_token_it_replaced() {
     let server = Server::start(vec![
@@ -952,9 +986,8 @@ fn a_sign_in_names_the_token_it_replaced() {
     assert_eq!(
         doc["warnings"],
         json!([
-            "the token `tok_00112233445566778899` this sign-in replaced stays valid on the \
-             server until it is revoked or rotated at \
-             `https://console.hippius.com/dashboard/settings`"
+            "this sign-in did not revoke the token `tok_00112233445566778899` it replaced; if \
+             that one is still valid, revoke it at `https://console.hippius.com/dashboard/settings`"
         ])
     );
     assert_eq!(server.requests().len(), 2);

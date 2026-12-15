@@ -17,11 +17,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versio
 - `hipc auth login --web`:
   - A failure after a poll whose answer did not come (a timeout, a broken connection, a 5xx) is `side_effects: partial`, not retryable, and its hint names the console settings, where a token the sign-in may have created can be removed. When a token the sign-in refused could not be revoked, the hint names the console settings and the `token_id`.
   - The first `note:` names the label the console lists the new token under and, at a terminal, `hipc auth login --paste` for a token you already hold. What is typed at the terminal while the sign-in waits is discarded before the command exits.
-  - A sign-in that replaces a stored token warns (a `warnings` entry in JSON) that the replaced one, named by its `token_id` when the profile holds it, stays valid until it is revoked in the console settings.
+  - A sign-in that replaces a stored token warns (a `warnings` entry in JSON) that it did not revoke the replaced one, named by its `token_id` when the profile holds it, and names the console settings, which can.
   - The browser opener runs without any `HIPPIUS_*` or `HIPC_*` variable, and on macOS it is `/usr/bin/open`.
-  - The verification URL must be on `https://console.hippius.com` for the default API origin, and there, on the API's own host, or on this machine for another one, with a path of letters, digits, and `/-._~%:+,=`; any other fails `internal` before anything is opened.
+  - The verification URL must be on `https://console.hippius.com` for the default API origin, and there, on the API's own host, on the `console.` host beside an `api.` one, or on this machine for another one, with a path of letters, digits, and `/-._~%:+,=`; any other fails `internal` before anything is opened.
 - `hipc auth login --token-file` warns when the group or others may read the file.
-- `scripts/install.sh` takes any value of `HIPC_INSTALL_REQUIRE_COSIGN` and `HIPC_INSTALL_REQUIRE_SIGNATURE` but an empty one, `0`, `false`, `no`, or `off` as set, and prints a `warning:` when `HIPC_INSTALL_SKIP_SIGNATURE=1` skips the signature check.
+- `scripts/install.sh` and the `@hippius/mcp` launcher take any value of `HIPC_INSTALL_REQUIRE_COSIGN` and `HIPC_INSTALL_REQUIRE_SIGNATURE` but an empty one, `0`, `false`, `no`, or `off` as set, and the script prints a `warning:` when `HIPC_INSTALL_SKIP_SIGNATURE=1` skips the signature check.
 
 ## [0.28.0] - 2026-12-15
 
