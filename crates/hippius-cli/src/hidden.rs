@@ -70,7 +70,7 @@ pub(crate) fn discard_typed_ahead() {
 }
 
 /// Discards what was typed at the terminal on stdin when dropped, so a command that waits
-/// without reading leaves no line behind for the shell to run. The caller has checked that
+/// without reading leaves the next prompt empty. The caller has checked that
 /// stdin is a terminal ([`crate::output::Terminal::can_prompt`]).
 ///
 /// Echo stays on meanwhile. Turning it off would need it put back however the wait ends, and

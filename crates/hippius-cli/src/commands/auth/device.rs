@@ -157,8 +157,8 @@ fn replaced_warning(login: &Login) -> String {
         .filter(|id| is_valid_token_id(id))
         .map_or_else(String::new, |id| format!(" `{id}`"));
     format!(
-        "the token{id} this sign-in replaced stays valid on the server until it is revoked or \
-         rotated at `{CONSOLE_TOKENS}`"
+        "this sign-in did not revoke the token{id} it replaced; if that one is still valid, revoke \
+         it at `{CONSOLE_TOKENS}`"
     )
 }
 
@@ -667,8 +667,9 @@ impl<'a> WebAddress<'a> {
 
     /// Whether this address may serve the approval page of the API at `api_origin`. For the
     /// default API that is the Hippius console over `https`, and nothing else. For another API
-    /// it is that console too, the API's own host, or this machine, over `https`, or over plain
-    /// `http` on this machine when the API itself is reached so.
+    /// it is that console too, the API's own host, the `console.` host beside an `api.` one, or
+    /// this machine, over `https`, or over plain `http` on this machine when the API itself is
+    /// reached so.
     fn serves_sign_in_of(&self, api_origin: &str) -> bool {
         let is = |host: &str| self.host.eq_ignore_ascii_case(host);
         let on_console = self.scheme == "https" && is(CONSOLE_HOST);
@@ -678,8 +679,12 @@ impl<'a> WebAddress<'a> {
         let on_this_machine = is("127.0.0.1") || is("localhost") || is("[::1]");
         match self.scheme {
             "https" => {
-                let api = WebAddress::parse(api_origin);
-                on_console || on_this_machine || api.is_some_and(|api| is(api.host))
+                let beside_api = WebAddress::parse(api_origin).is_some_and(|api| {
+                    let domain = api.host.split_once('.');
+                    let console = domain.filter(|(name, _)| name.eq_ignore_ascii_case("api"));
+                    is(api.host) || console.is_some_and(|(_, at)| is(&format!("console.{at}")))
+                });
+                on_console || on_this_machine || beside_api
             }
             _ => on_this_machine && api_origin.starts_with("http://"),
         }
@@ -782,7 +787,9 @@ fn poll_until_answered(
                     None => routes::auth::DevicePollError::default(),
                 };
                 match poll_err.error.as_deref() {
+                    // The code is unused so far, so no earlier poll issued a token.
                     Some("authorization_pending") => {
+                        *answer_lost = false;
                         failures = 0;
                         interval_secs = next_poll_interval(interval_secs, false, poll_err.interval);
                     }
@@ -791,6 +798,7 @@ fn poll_until_answered(
                         interval_secs = next_poll_interval(interval_secs, true, poll_err.interval);
                     }
                     Some("access_denied") => {
+                        *answer_lost = false;
                         return Err(poll_terminal_error(
                             Error::new(Failure::Auth, "sign-in was denied in the console")
                                 .with_hint(rerun_web_hint(ctx)),
@@ -1367,6 +1375,8 @@ mod tests {
             ("https://console.hippius.com:8443/auth", [false, true, true]),
             ("https://api.example.com/auth/device", [false, true, false]),
             ("https://api.example.com:9443/auth", [false, true, false]),
+            ("https://console.example.com/auth", [false, true, false]),
+            ("https://console.api.example.com/auth", [false; 3]),
             ("https://localhost:3000/auth/device", [false, true, true]),
             ("http://127.0.0.1:8080/auth/device", [false, false, true]),
             ("http://[::1]:8080/auth/device", [false, false, true]),
