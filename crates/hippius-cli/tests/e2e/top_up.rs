@@ -1,9 +1,9 @@
-//! `hipc billing top-up`: a card or Bitcoin checkout of the balance.
+//! `hippius billing top-up`: a card or Bitcoin checkout of the balance.
 
 use hippius::routes::billing;
 use serde_json::json;
 
-use crate::common::{Hipc, Home, MEMBER, Reply, Server, draft, no_server, route, route_of};
+use crate::common::{Hippius, Home, MEMBER, Reply, Server, draft, no_server, route, route_of};
 
 const CARD: &str = "/api/billing/stripe/create-checkout-session/";
 const BITCOIN: &str = "/api/billing/btcpay/create-invoice/";
@@ -27,7 +27,7 @@ fn a_card_top_up_prints_the_server_body_with_the_checkout_url() {
         Reply::json(200, body),
     )]);
     let words = top_up("50", "card", &["--yes"]);
-    let run = Hipc::against(&Home::new(), &server).run(&args(&words));
+    let run = Hippius::against(&Home::new(), &server).run(&args(&words));
     assert_eq!(run.code(), Some(0), "{}", run.stderr());
     assert_eq!(
         run.stdout(),
@@ -53,7 +53,9 @@ fn a_bitcoin_top_up_posts_to_btcpay() {
         Reply::json(201, body),
     )]);
     let words = top_up("20.5", "bitcoin", &["--yes"]);
-    let doc = Hipc::against(&Home::new(), &server).run(&args(&words)).ok();
+    let doc = Hippius::against(&Home::new(), &server)
+        .run(&args(&words))
+        .ok();
     assert_eq!(doc["invoice_id"], "inv_1");
     assert_eq!(server.only_request().json(), json!({"amount": "20.50"}));
 }
@@ -61,7 +63,7 @@ fn a_bitcoin_top_up_posts_to_btcpay() {
 #[test]
 fn without_yes_on_a_pipe_nothing_is_sent() {
     let server = Server::start(vec![]);
-    let error = Hipc::against(&Home::new(), &server)
+    let error = Hippius::against(&Home::new(), &server)
         .run(&args(&top_up("50", "card", &[])))
         .fails(2, "confirmation_required");
     assert_eq!(
@@ -84,9 +86,9 @@ fn a_dry_run_shows_the_post_and_needs_no_token_or_yes() {
     });
     let mut doc = json!({ "dry_run": true });
     doc["requests"] = json!([post]);
-    assert_eq!(Hipc::new(&Home::new()).run(&args(&words)).dry_ok(), doc);
+    assert_eq!(Hippius::new(&Home::new()).run(&args(&words)).dry_ok(), doc);
     let words = top_up("100000.00", "bitcoin", &["--dry-run"]);
-    let doc = Hipc::new(&Home::new()).run(&args(&words)).dry_ok();
+    let doc = Hippius::new(&Home::new()).run(&args(&words)).dry_ok();
     assert_eq!(draft(&doc)["url"], format!("{}{BITCOIN}", no_server()));
     assert_eq!(draft(&doc)["body"], json!({"amount": "100000.00"}));
     assert_eq!(doc["requests"].as_array().map(Vec::len), Some(1), "{doc}");
@@ -102,7 +104,7 @@ fn each_method_takes_its_whole_range_and_nothing_past_it() {
         ("0099.9", "card"),
     ] {
         let words = top_up(amount, method, &["--dry-run"]);
-        Hipc::new(&Home::new()).run(&args(&words)).ok();
+        Hippius::new(&Home::new()).run(&args(&words)).ok();
     }
     for (amount, method, range) in [
         ("9.99", "card", "`10.00` to `10000.00`"),
@@ -113,7 +115,7 @@ fn each_method_takes_its_whole_range_and_nothing_past_it() {
     ] {
         // The range is checked before the dry run and before the membership refusal.
         let words = top_up(amount, method, &["--dry-run"]);
-        let error = Hipc::new(&Home::new())
+        let error = Hippius::new(&Home::new())
             .env("HIPPIUS_ACCOUNT", MEMBER)
             .run(&args(&words))
             .fails(2, "usage");
@@ -125,17 +127,17 @@ fn each_method_takes_its_whole_range_and_nothing_past_it() {
 }
 
 /// The amount is argv, so it is checked before the config file is read (tenet 5): a config
-/// that does not parse does not hide it, and a read of `hipc billing` still reports the
+/// that does not parse does not hide it, and a read of `hippius billing` still reports the
 /// config.
 #[test]
 fn the_amount_is_checked_before_the_config_file() {
     let home = Home::new();
     home.write_config("this is not TOML [[");
     let words = top_up("5", "card", &["--yes"]);
-    let error = Hipc::new(&home).run(&args(&words)).fails(2, "usage");
+    let error = Hippius::new(&home).run(&args(&words)).fails(2, "usage");
     let message = error["message"].as_str().unwrap();
     assert!(message.contains("`--amount 5.00` is outside"), "{message}");
-    let run = Hipc::new(&home).run(&["billing", "balance"]);
+    let run = Hippius::new(&home).run(&["billing", "balance"]);
     assert_ne!(run.code(), Some(0));
     assert!(run.stderr().contains("config.toml"), "{}", run.stderr());
 }
@@ -158,7 +160,7 @@ fn an_amount_that_is_not_dollars_to_the_cent_is_usage() {
         "99999999999999999999",
     ] {
         let words = top_up(amount, "card", &["--dry-run"]);
-        let run = Hipc::new(&Home::new()).run(&args(&words));
+        let run = Hippius::new(&Home::new()).run(&args(&words));
         assert_eq!(run.code(), Some(2), "{amount:?}: {}", run.stderr());
         assert_eq!(run.stdout(), "");
         assert!(
@@ -167,7 +169,7 @@ fn an_amount_that_is_not_dollars_to_the_cent_is_usage() {
             run.stderr()
         );
     }
-    let run = Hipc::new(&Home::new()).run(&args(&top_up("50", "usdc", &["--dry-run"])));
+    let run = Hippius::new(&Home::new()).run(&args(&top_up("50", "usdc", &["--dry-run"])));
     assert_eq!(run.code(), Some(2), "{}", run.stderr());
 }
 
@@ -177,7 +179,7 @@ fn a_membership_is_refused_before_anything_is_sent_a_dry_run_included() {
     for extra in ["--yes", "--dry-run"] {
         for method in ["card", "bitcoin"] {
             let words = top_up("50", method, &[extra]);
-            let error = Hipc::against(&Home::new(), &server)
+            let error = Hippius::against(&Home::new(), &server)
                 .env("HIPPIUS_ACCOUNT", MEMBER)
                 .run(&args(&words))
                 .fails(2, "account_scope_unsupported");
@@ -185,7 +187,7 @@ fn a_membership_is_refused_before_anything_is_sent_a_dry_run_included() {
                 error["message"],
                 format!(
                     "a top-up in another account needs a billing account from `--billing`, \
-                     `HIPPIUS_BILLING`, or `hipc account billing-accounts use`, and the selected \
+                     `HIPPIUS_BILLING`, or `hippius account billing-accounts use`, and the selected \
                      account is `{MEMBER}` from `HIPPIUS_ACCOUNT`"
                 )
             );
@@ -211,7 +213,7 @@ fn text_mode_notes_the_checkout_url_without_its_query_values() {
         top_up("50", "card", &["--yes"]),
     ]
     .concat();
-    let run = Hipc::against(&Home::new(), &server).run(&args(&words));
+    let run = Hippius::against(&Home::new(), &server).run(&args(&words));
     assert_eq!(run.code(), Some(0), "{}", run.stderr());
     assert_eq!(
         run.stderr(),
@@ -219,7 +221,7 @@ fn text_mode_notes_the_checkout_url_without_its_query_values() {
          `https://checkout.stripe.com/c/pay/cs_1?secret=<redacted>` is paid\n"
     );
     let quiet = [words, vec!["--quiet".to_owned()]].concat();
-    let run = Hipc::against(&Home::new(), &server).run(&args(&quiet));
+    let run = Hippius::against(&Home::new(), &server).run(&args(&quiet));
     assert_eq!(run.code(), Some(0), "{}", run.stderr());
     assert_eq!(run.stderr(), "");
 }
@@ -236,7 +238,7 @@ fn an_answer_without_a_checkout_url_notes_that_nothing_is_paid() {
         top_up("25", "bitcoin", &["--yes"]),
     ]
     .concat();
-    let run = Hipc::against(&Home::new(), &server).run(&args(&words));
+    let run = Hippius::against(&Home::new(), &server).run(&args(&words));
     assert_eq!(run.code(), Some(0), "{}", run.stderr());
     assert_eq!(
         run.stderr(),
@@ -252,7 +254,7 @@ fn a_refused_top_up_changed_nothing() {
         [],
         Reply::json(400, r#"{"error":"Minimum amount is $10"}"#),
     )]);
-    let error = Hipc::against(&Home::new(), &server)
+    let error = Hippius::against(&Home::new(), &server)
         .run(&args(&top_up("50", "card", &["--yes"])))
         .fails(1, "validation");
     assert_eq!(error["side_effects"], "none");
@@ -282,7 +284,7 @@ fn a_top_up_answered_502_503_or_not_at_all_is_partial() {
         {
             let server = Server::start(vec![route("POST", path, reply)]);
             let words = top_up("50", method, &["--yes", "--request-timeout", "1"]);
-            let error = Hipc::against(&Home::new(), &server)
+            let error = Hippius::against(&Home::new(), &server)
                 .run(&args(&words))
                 .fails(1, code);
             assert_eq!(error["side_effects"], "partial", "{method}: {error}");
@@ -294,7 +296,7 @@ fn a_top_up_answered_502_503_or_not_at_all_is_partial() {
 
 #[test]
 fn the_schema_calls_a_top_up_a_confirmed_spend() {
-    let schema = Hipc::new(&Home::new()).run(&["schema"]).json();
+    let schema = Hippius::new(&Home::new()).run(&["schema"]).json();
     let row = schema["commands"]
         .as_array()
         .unwrap()

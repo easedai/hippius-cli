@@ -19,7 +19,7 @@ routes! {
     TOKEN_REVOKE_SELF: 0 = Route::post("/api/auth/tokens/revoke-self/").personal();
 }
 
-/// The scopes `hipc auth login --web` asks for when `--scopes` is not given: every product
+/// The scopes `hippius auth login --web` asks for when `--scopes` is not given: every product
 /// scope but the opt-in `account` and `sandbox`. A hint that names a login builds its
 /// `--scopes` from this list, so adding a default scope here changes every such hint.
 pub const DEFAULT_SCOPES: [&str; 6] = ["billing", "compute", "dns", "read", "registry", "storage"];
@@ -46,7 +46,7 @@ impl fmt::Debug for DevicePollBody<'_> {
     }
 }
 
-/// What [`DEVICE_START`] answers, as far as `hipc` decides on it. `Debug` never shows
+/// What [`DEVICE_START`] answers, as far as `hippius` decides on it. `Debug` never shows
 /// `device_code`, and `device_code` clears its bytes when dropped.
 #[derive(Default, Deserialize)]
 pub struct DeviceStartAnswer {
@@ -86,7 +86,7 @@ pub struct DevicePollAnswer {
     /// The issued personal access token (`hipc_pat_...`).
     #[serde(default, deserialize_with = "secret_field")]
     pub access_token: Option<Zeroizing<String>>,
-    /// The scheme the token is sent with: `Token`, the one `hipc` sends.
+    /// The scheme the token is sent with: `Token`, the one `hippius` sends.
     #[serde(default, deserialize_with = "field")]
     pub token_type: Option<String>,
     /// The non-secret token identifier (`tok_...`).
