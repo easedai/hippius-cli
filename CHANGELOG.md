@@ -8,6 +8,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versio
 
 ### Added
 
+- Daily per-bucket S3 storage usage and cost (`hipc s3 buckets usage [--from <DAY>] [--to <DAY>] [--bucket <BUCKET> | --bucket-id <UUID>] [--limit <1..=1000>] [--page-token <TOKEN> | --all]` and `hippius_s3_buckets` MCP action `"usage"`), reading `GET /api/objectstore/buckets/usage/` with account (`X-Hippius-Account`) and project (`X-Hippius-Project`) scoping, frozen daily metrics on closed UTC days (`final: true`, deleted buckets included), live usage on the current UTC day (`final: false`), and `--dry-run` preview support.
 - `--env-file <path>` on `hipc sandbox create` and `hipc sandbox exec`, repeatable: environment variables from a JSON object of names to string values, so a value need not be on the command line. The file is held to the checks of App Engine's `--secrets-file` (a regular file of the current user with mode 0600, not a symlink, in a directory no one else can write), and a name given twice, in `--env`, in a file, or in both, is refused with `usage`, as a repeated `--env` is.
 - `--allow-host <host>` on `hipc sandbox forward`, repeatable: a name besides the loopback ones whose HTTP requests are relayed (see Changed).
 
