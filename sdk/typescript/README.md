@@ -14,6 +14,8 @@ brew trust thenervelab/tap && brew install thenervelab/tap/hipc
 curl -q --proto '=https' --tlsv1.2 -fsSL https://github.com/thenervelab/hippius-cli/releases/latest/download/install.sh | sh
 ```
 
+Passing `env` needs a `hipc` newer than 0.28.0: the values go to it in a private `--env-file` that is removed when it ends, never on its command line.
+
 > **Warning:** Do **not** run `pip install hipc` — `hipc` on PyPI is an unrelated third-party package, not Hippius.
 
 ## Quick Start
@@ -28,7 +30,10 @@ try {
   });
   console.log(res.stdout); // "42\n"
 
-  const verdict = await Sandbox.verifyReceipt("receipt.json");
+  // Whoever verifies a receipt names the owner it must come from.
+  const verdict = await Sandbox.verifyReceipt("receipt.json", {
+    expectedOwnerPk: String(sbx.data.owner_ed25519_pk),
+  });
   console.log(verdict.verified); // true
 
   const job = await sbx.execDetach(["node", "-e", "setInterval(() => {}, 1000)"]);

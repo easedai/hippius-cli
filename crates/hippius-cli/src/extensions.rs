@@ -192,8 +192,8 @@ pub(crate) fn refusal_when_missing<S: AsRef<str>>(path: &[S]) -> Option<hippius:
 /// A command for `program`, without any `HIPPIUS_*` or `HIPC_*` variable of this process:
 /// the extension gets only what `hipc` sets for it (contract v1, amendment 2), so a variable
 /// meant for `hipc`, or a password or server URL meant for the extension on its own, does not
-/// reach a run `hipc` started (tenet 8).
-fn scrubbed(program: &Path) -> Command {
+/// reach a run `hipc` started (tenet 8). The browser opener of `hipc auth login` runs so too.
+pub(crate) fn scrubbed(program: &Path) -> Command {
     let mut command = Command::new(program);
     for (name, _) in std::env::vars_os() {
         let bytes = name.as_encoded_bytes();

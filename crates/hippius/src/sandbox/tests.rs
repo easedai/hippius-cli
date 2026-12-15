@@ -639,19 +639,104 @@ fn owner_key_and_endpoint_and_policy_error_paths_are_covered() {
         crate::Code::Validation
     );
 
-    let ok_pol = SandboxAttestationPolicy::parse_allowed_verity_roots(&format!(
-        " {}, {} ",
-        "aa".repeat(32),
-        "bb".repeat(32)
-    ))
-    .unwrap();
+    let two_roots = format!(" {}, {} ", "aa".repeat(32), "bb".repeat(32));
+    let ok_pol =
+        SandboxAttestationPolicy::parse_allowed_verity_roots(OsStr::new(&two_roots)).unwrap();
     assert_eq!(ok_pol.allowed_verity_roots.len(), 2);
+}
+
+#[test]
+fn a_set_verity_roots_variable_that_names_no_readable_root_is_usage() {
+    let not_utf8 = std::os::unix::ffi::OsStrExt::from_bytes(b"\xff".as_slice());
+    let one_bad = format!("{},nope", "aa".repeat(32));
+    for raw in [
+        OsStr::new(""),
+        OsStr::new(" , "),
+        OsStr::new("not-hex"),
+        OsStr::new(&one_bad),
+        not_utf8,
+    ] {
+        let error = SandboxAttestationPolicy::parse_allowed_verity_roots(raw).unwrap_err();
+        assert_eq!(error.code(), crate::Code::Usage, "{raw:?}");
+        assert!(error.message().contains(VERITY_ROOTS_VARIABLE));
+    }
+}
+
+/// A body with neither `Content-Length` nor chunked framing ends with the connection. One that
+/// ends with no TLS `close_notify` is taken only when its own content shows that it is whole.
+#[test]
+fn an_unframed_agent_body_needs_a_clean_close_or_a_content_that_ends_by_itself() {
+    let owner = SandboxOwnerKey::generate().unwrap();
+    let agent = SandboxOwnerKey::generate().unwrap();
+    let (server_cfg, spki) = mock_tls_server_cfg(&agent);
+    let head = |status: &str, kind: &str| {
+        format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nConnection: close\r\n\r\n")
+    };
+    let raw = head("200 OK", "application/octet-stream");
+    let json_head = head("200 OK", "application/json");
+    let cut = |text: String| vec![text.into_bytes(), b"__NO_CLOSE_NOTIFY__".to_vec()];
+    let replies = vec![
+        // file_read: raw bytes after a clean close, and without one, JSON text included.
+        vec![format!("{raw}whole").into_bytes()],
+        cut(format!("{raw}who")),
+        cut(format!("{raw}{{\"a\":1}}")),
+        // file_list: a whole JSON object, half of one, and nothing at all.
+        cut(format!("{json_head}{{\"ok\":true}}")),
+        cut(format!("{json_head}{{\"ok\":")),
+        cut(json_head),
+        // A 204 has no body, and an error is told by its status.
+        cut("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_owned()),
+        cut(format!("{}gone", head("404 Not Found", "text/plain"))),
+        // exec: the `done` event ends the output.
+        cut(format!(
+            "{}{{\"type\":\"done\",\"exit_code\":0}}\n",
+            head("200 OK", "application/x-ndjson")
+        )),
+    ];
+    let (port, handle) = spawn_scripted_mtls_server(server_cfg, replies);
+    let ep = VerifiedSandboxEndpoint {
+        wt0_ip: Ipv4Addr::new(100, 64, 0, 10),
+        test_override: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
+        ratls_spki_sha256: spki,
+        product: Product::Genoa,
+    };
+    let client = SandboxAgentClient::new(ep, &owner, Duration::from_secs(5));
+
+    assert_eq!(client.file_read("/workspace/a", None).unwrap(), b"whole");
+    for _ in 0..2 {
+        let error = client.file_read("/workspace/a", None).unwrap_err();
+        assert_eq!(error.code(), crate::Code::Unavailable);
+        assert!(error.message().contains("ended without a close"));
+    }
+    assert_eq!(client.file_list("/workspace").unwrap()["ok"], json!(true));
+    for _ in 0..2 {
+        assert_eq!(
+            client.file_list("/workspace").unwrap_err().code(),
+            crate::Code::Unavailable
+        );
+    }
     assert_eq!(
-        SandboxAttestationPolicy::parse_allowed_verity_roots("not-hex")
-            .unwrap_err()
-            .code(),
-        crate::Code::Validation
+        client.file_delete("/workspace/a").unwrap()["ok"],
+        json!(true)
     );
+    assert_eq!(
+        client.file_list("/workspace").unwrap_err().code(),
+        crate::Code::NotFound
+    );
+    let env = BTreeMap::new();
+    let request = AgentExecRequest {
+        exec_id: None,
+        cmd: "true",
+        args: &[],
+        cwd: None,
+        env: &env,
+        stdin_b64: None,
+        timeout_s: None,
+        max_output_bytes: None,
+    };
+    let done = client.exec(&request, &mut |_| {}, &mut |_| {}).unwrap();
+    assert_eq!(done.exit_code, Some(0));
+    handle.join().unwrap();
 }
 
 #[test]
@@ -1392,7 +1477,7 @@ fn mtls_client_http_framing_and_error_paths_are_covered() {
         vec![b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\xff\r\n".to_vec()],
         // 31: read_chunked invalid hex chunk size
         vec![b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZZ\r\n".to_vec()],
-        // 32: close-delimited response closed without TLS close_notify (covers fill_raw UnexpectedEof)
+        // 32: close-delimited response closed without TLS close_notify whose JSON object is whole
         vec![
             b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"ok\":true}".to_vec(),
             b"__NO_CLOSE_NOTIFY__".to_vec(),
@@ -1594,7 +1679,7 @@ fn mtls_client_http_framing_and_error_paths_are_covered() {
         );
     }
 
-    // 32: close-delimited TCP EOF without TLS close_notify -> fill_raw UnexpectedEof => Ok(0)
+    // 32: close-delimited TCP EOF without TLS close_notify after a whole JSON object
     assert_eq!(client.file_list("/workspace").unwrap()["ok"], json!(true));
 
     handle.join().unwrap();

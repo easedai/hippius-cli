@@ -3794,6 +3794,95 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
       "path": [
         "s3",
         "buckets",
+        "usage"
+      ],
+      "about": "Daily storage usage and cost per bucket",
+      "effect": "read_only",
+      "confirmation": false,
+      "reveal": false,
+      "pagination": true,
+      "confirmation_when": null,
+      "reveal_when": null,
+      "refused_when": null,
+      "guards": [],
+      "args": [],
+      "flags": [
+        {
+          "name": "--from",
+          "value_name": "DAY",
+          "required": false,
+          "repeats": false,
+          "possible_values": [],
+          "default": null,
+          "help": "The first UTC day, as YYYY-MM-DD"
+        },
+        {
+          "name": "--to",
+          "value_name": "DAY",
+          "required": false,
+          "repeats": false,
+          "possible_values": [],
+          "default": null,
+          "help": "The last UTC day, included, on or after --from, as YYYY-MM-DD"
+        },
+        {
+          "name": "--bucket",
+          "value_name": "BUCKET",
+          "required": false,
+          "repeats": false,
+          "possible_values": [],
+          "default": null,
+          "help": "Filter to one bucket by name; not with --bucket-id"
+        },
+        {
+          "name": "--bucket-id",
+          "value_name": "UUID",
+          "required": false,
+          "repeats": false,
+          "possible_values": [],
+          "default": null,
+          "help": "Filter to one bucket by its UUID, deleted buckets included; not with --bucket"
+        },
+        {
+          "name": "--limit",
+          "value_name": "LIMIT",
+          "required": false,
+          "repeats": false,
+          "possible_values": [],
+          "default": "100",
+          "help": "Rows per page, 1 to 1000"
+        },
+        {
+          "name": "--page-token",
+          "value_name": "TOKEN",
+          "required": false,
+          "repeats": false,
+          "possible_values": [],
+          "default": null,
+          "help": "The page to fetch, from a previous answer's next_page_token"
+        },
+        {
+          "name": "--all",
+          "value_name": null,
+          "required": false,
+          "repeats": false,
+          "possible_values": [],
+          "default": null,
+          "help": "Follow every page: one JSON array, or one table in text mode"
+        }
+      ],
+      "required_groups": [],
+      "routes": [
+        {
+          "method": "GET",
+          "path": "/api/objectstore/buckets/usage/"
+        }
+      ]
+    },
+    {
+      "path": [
+        "s3",
+        "buckets",
         "acl",
         "list"
       ],
@@ -15950,7 +16039,16 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": true,
           "possible_values": [],
           "default": null,
-          "help": "Environment variable KEY=VALUE delivered end-to-end encrypted to the attested sandbox via POST /v1/secrets over mTLS, repeatable up to 64 entries"
+          "help": "Environment variable KEY=VALUE delivered end-to-end encrypted to the attested sandbox via POST /v1/secrets over mTLS, repeatable up to 64 entries; pass a secret with --env-file"
+        },
+        {
+          "name": "--env-file",
+          "value_name": "PATH",
+          "required": false,
+          "repeats": true,
+          "possible_values": [],
+          "default": null,
+          "help": "Mode-0600 JSON object of environment variable names to string values, delivered as --env entries are without putting a value on the command line; repeatable, and a name given twice, in --env or in a file, is refused"
         },
         {
           "name": "--idempotency-key",
@@ -15977,7 +16075,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Connect directly over this device's enrolled isolated private network (https://<wt0_ip>:8443) when delivering --env secrets instead of the default zero-install encrypted L4 byte tunnel"
+          "help": "Connect directly over this device's enrolled isolated private network (https://<wt0_ip>:8443) when delivering --env and --env-file values instead of the default zero-install encrypted L4 byte tunnel"
         },
         {
           "name": "--request-netbird-setup-key",
@@ -16180,7 +16278,16 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": true,
           "possible_values": [],
           "default": null,
-          "help": "Extra environment variable KEY=VALUE sent directly to the sandbox over mTLS for this command, repeatable up to 64 entries"
+          "help": "Extra environment variable KEY=VALUE sent directly to the sandbox over mTLS for this command, repeatable up to 64 entries; pass a secret with --env-file"
+        },
+        {
+          "name": "--env-file",
+          "value_name": "PATH",
+          "required": false,
+          "repeats": true,
+          "possible_values": [],
+          "default": null,
+          "help": "Mode-0600 JSON object of environment variable names to string values, sent as --env entries are without putting a value on the command line; repeatable, and a name given twice, in --env or in a file, is refused"
         },
         {
           "name": "--timeout",
@@ -16216,7 +16323,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Write a mode-0600 signed hardware-attested execution receipt JSON file to this new path"
+          "help": "Write a mode-0600 execution receipt, signed with the owner key, to this new JSON file"
         },
         {
           "name": "--direct",
@@ -16598,6 +16705,15 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "help": "Stop and exit 0 after relaying this many requests (a connection that sends nothing or is refused does not count)"
         },
         {
+          "name": "--allow-host",
+          "value_name": "HOST",
+          "required": false,
+          "repeats": true,
+          "possible_values": [],
+          "default": null,
+          "help": "Also relay HTTP requests whose Host is this name, with any port, such as app.localhost; repeatable"
+        },
+        {
           "name": "--direct",
           "value_name": null,
           "required": false,
@@ -16633,7 +16749,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
         "sandbox",
         "verify-receipt"
       ],
-      "about": "Verify a hardware-attested sandbox execution receipt offline without an API token",
+      "about": "Verify offline that a sandbox execution receipt is the statement of the owner you name",
       "effect": "read_only",
       "confirmation": false,
       "reveal": false,
@@ -16665,11 +16781,11 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
         {
           "name": "--expected-owner-pk",
           "value_name": "HEX",
-          "required": false,
+          "required": true,
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Require the receipt signer and measured_cmdline owner public key to match this 64-character lowercase hex Ed25519 public key"
+          "help": "The Ed25519 public key of the sandbox owner whose receipt this must be, as 64 lowercase hex characters: get it from that owner (owner_ed25519_pk in hipc sandbox get), not from the receipt"
         }
       ],
       "required_groups": [],

@@ -28,8 +28,9 @@ use hippius::{
 use serde_json::{Value, json};
 
 use super::{
-    AgentConnect, DEFAULT_WAIT_TIMEOUT_SECS, SANDBOX_LIST_COMMAND, build_tunnel_ticket_request, cp,
-    exec_failure, home_dir, map_result, mint_and_connect_ws_tunnel, noop_sink, wait_for_ready,
+    AgentConnect, DEFAULT_WAIT_TIMEOUT_SECS, SANDBOX_LIST_COMMAND, build_tunnel_ticket_request,
+    check_document_names, cp, exec_failure, home_dir, map_result, mint_and_connect_ws_tunnel,
+    noop_sink, wait_for_ready,
 };
 use crate::cli::{SandboxConvertToVm, SandboxId, VmId};
 use crate::commands::compute::VMS_LIST_COMMAND;
@@ -470,6 +471,7 @@ fn execute_confirmed_conversion(
         .listed_by(SANDBOX_LIST_COMMAND)
         .about(format!("get the sandbox `{id}`"));
     let initial_doc = map_result(ctx, ctx.send(client, &get_req))?.document()?;
+    check_document_names(&initial_doc, id)?;
     let initial_view: SandboxView = view_of(&initial_doc);
 
     let unlocked_vault = if args.sealed && !args.no_wait {
@@ -668,6 +670,7 @@ fn resume_paused_sandbox(
         .json(&EmptyBody {})
         .about(format!("resume the paused sandbox `{id}` for conversion"));
     let started = map_result(ctx, ctx.send_confirmed(client, &start_req, confirmed))?.document()?;
+    check_document_names(&started, id).map_err(|err| err.after_write(started.clone()))?;
     let timeout = Duration::from_secs(wait_timeout.unwrap_or(DEFAULT_WAIT_TIMEOUT_SECS));
     wait_for_ready(ctx, client, started, timeout)
 }
@@ -1348,7 +1351,7 @@ with tarfile.open(out, 'w:gz') as tf:
                         } else if body_str.contains("\"realpath\"") {
                             (0, format!("{SAMPLE_GUEST_ARCHIVE}\n"))
                         } else if body_str.contains("\"stat\"") {
-                            (0, format!("{}:600:regular file\n", archive_bytes.len()))
+                            (0, format!("{}:regular file\n", archive_bytes.len()))
                         } else if body_str.contains("\"dd\"") {
                             let dd_payload = format!(
                                 "{{\"type\":\"stdout\",\"data_b64\":\"{}\"}}\n{{\"type\":\"done\",\"exit_code\":0,\"timed_out\":false,\"duration_ms\":1}}\n",

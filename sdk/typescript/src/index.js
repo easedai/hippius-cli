@@ -1,4 +1,7 @@
 import { execFile } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 const SANDBOX_ID_RE = /^sbx_[A-Za-z0-9_-]{1,60}$/;
 const JOB_ID_RE = /^job_[A-Za-z0-9_-]{1,60}$/;
@@ -116,6 +119,25 @@ function parseHipcError(stderr, exitCode, stdout = "") {
     exitCode,
     partialResult,
   );
+}
+
+// Runs `hipc sandbox create` or `exec` with the sandbox variables `sandboxEnv`, which go in a
+// mode-0600 `--env-file` in a new private directory, removed once `hipc` ended, and never on argv.
+async function runHipcWithEnvFile(options, args, sandboxEnv) {
+  const entries = Object.entries(sandboxEnv ?? {}).map(([key, value]) => [key, String(value)]);
+  if (entries.length === 0) {
+    return await runHipc(options, args);
+  }
+  // `mkdtemp` makes the directory with mode 0700.
+  const privateDir = await mkdtemp(path.join(tmpdir(), "hippius-sandbox-"));
+  try {
+    const file = path.join(privateDir, "env.json");
+    await writeFile(file, JSON.stringify(Object.fromEntries(entries)), { flag: "wx", mode: 0o600 });
+    // After `sandbox create` or `sandbox exec`, before any `--`.
+    return await runHipc(options, [...args.slice(0, 2), `--env-file=${file}`, ...args.slice(2)]);
+  } finally {
+    await rm(privateDir, { recursive: true, force: true });
+  }
 }
 
 async function runHipc(options, args, extraEnv = undefined) {
@@ -307,12 +329,7 @@ export class Sandbox {
     } else if (options.waitTimeout !== undefined) {
       args.push("--wait-timeout", String(options.waitTimeout));
     }
-    if (options.env) {
-      for (const [key, value] of Object.entries(options.env)) {
-        args.push(`--env=${key}=${value}`);
-      }
-    }
-    const raw = await runHipc(options, args);
+    const raw = await runHipcWithEnvFile(options, args, options.env);
     return new Sandbox(raw, options);
   }
 
@@ -337,13 +354,18 @@ export class Sandbox {
       .map((item) => new Sandbox(item, options));
   }
 
-  static async verifyReceipt(receiptFile, options = {}) {
-    const args = ["sandbox", "verify-receipt", `--receipt-file=${receiptFile}`];
+  static async verifyReceipt(receiptFile, options) {
+    if (!options?.expectedOwnerPk) {
+      throw new TypeError("verifyReceipt requires options.expectedOwnerPk");
+    }
+    const args = [
+      "sandbox",
+      "verify-receipt",
+      `--receipt-file=${receiptFile}`,
+      `--expected-owner-pk=${options.expectedOwnerPk}`,
+    ];
     if (options.expectedMeasurement) {
       args.push(`--expected-measurement=${options.expectedMeasurement}`);
-    }
-    if (options.expectedOwnerPk) {
-      args.push(`--expected-owner-pk=${options.expectedOwnerPk}`);
     }
     return await runHipc({ hipcBin: options.hipcBin }, args);
   }
@@ -383,14 +405,9 @@ export class Sandbox {
     if (options.receiptOut) {
       args.push(`--receipt-out=${options.receiptOut}`);
     }
-    if (options.env) {
-      for (const [key, value] of Object.entries(options.env)) {
-        args.push(`--env=${key}=${value}`);
-      }
-    }
     args.push("--", ...argvParts);
     try {
-      return await runHipc(this.#options, args);
+      return await runHipcWithEnvFile(this.#options, args, options.env);
     } catch (err) {
       if (
         options.check === false &&
@@ -420,13 +437,8 @@ export class Sandbox {
     if (useShell) {
       args.push("--shell");
     }
-    if (options.env) {
-      for (const [key, value] of Object.entries(options.env)) {
-        args.push(`--env=${key}=${value}`);
-      }
-    }
     args.push("--", ...argvParts);
-    return await runHipc(this.#options, args);
+    return await runHipcWithEnvFile(this.#options, args, options.env);
   }
 
   async jobs() {

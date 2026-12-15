@@ -3,9 +3,15 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read as _};
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use clap::Parser as _;
 use serde_json::{Map, Value, json};
+
+use crate::cli::{self, Cli, Sandbox};
+use crate::commands::files;
 
 /// Maximum bytes captured per stream (`stdout` / `stderr`) from a child `hipc` process (`8 MiB`).
 pub(super) const MAX_CHILD_STREAM_BYTES: usize = 8 * 1024 * 1024;
@@ -607,6 +613,28 @@ fn handle_s3_buckets(
             }
             cmd_args.extend(["--".to_owned(), bucket]);
             path_vec(&["s3", "buckets", "objects", "list"])
+        }
+        "usage" => {
+            for (key, flag) in [
+                ("from", "--from"),
+                ("to", "--to"),
+                ("bucket_name", "--bucket"),
+                ("bucket_id", "--bucket-id"),
+            ] {
+                if let Some(v) = opt_non_flag_str(args, key)? {
+                    cmd_args.push(format!("{flag}={v}"));
+                }
+            }
+            if let Some(limit) = opt_u64(args, "limit")? {
+                cmd_args.extend(["--limit".to_owned(), limit.to_string()]);
+            }
+            if let Some(token) = opt_str(args, "page_token")? {
+                cmd_args.push(format!("--page-token={token}"));
+            }
+            if opt_bool(args, "all")?.unwrap_or(false) {
+                cmd_args.push("--all".to_owned());
+            }
+            path_vec(&["s3", "buckets", "usage"])
         }
         _ => {
             return Err(tool_err(
@@ -1541,7 +1569,78 @@ fn handle_cli_run(
     }
     let raw_args = opt_str_vec(args, "args")?;
     validate_cli_run_command_and_args(&command, &raw_args, gates.dry_run)?;
+    let (raw_args, _env_file) = env_in_a_file(&std::env::temp_dir(), &command, raw_args)
+        .map_err(|why| tool_err("internal", why, None))?;
     execute_validated((cfg, schema_doc), runner, &command, &raw_args, &gates)
+}
+
+/// The private directory of one `--env-file`, removed with the file when dropped.
+#[derive(Debug)]
+pub(super) struct EnvFile {
+    pub(super) dir: PathBuf,
+}
+
+impl Drop for EnvFile {
+    fn drop(&mut self) {
+        // Best effort: nothing can be done about a directory that cannot be removed.
+        drop(std::fs::remove_dir_all(&self.dir));
+    }
+}
+
+/// `raw_args` with the `--env` values of a sandbox command moved to a mode-0600 `--env-file` in a
+/// new directory under `base`, so no value that may be secret is in argv (tenet 9).
+/// The file lasts as long as the returned [`EnvFile`]. Arguments that the command line refuses, or
+/// that hold no `--env`, are returned as they are.
+pub(super) fn env_in_a_file(
+    base: &Path,
+    command: &[String],
+    raw_args: Vec<String>,
+) -> Result<(Vec<String>, Option<EnvFile>), String> {
+    let words = ["hipc"]
+        .into_iter()
+        .chain(command.iter().map(String::as_str));
+    let words = words.chain(raw_args.iter().map(String::as_str));
+    let env = match Cli::try_parse_from(words).map(|cli| cli.command) {
+        Ok(cli::Command::Sandbox(Sandbox::Create(args))) => args.env,
+        Ok(cli::Command::Sandbox(Sandbox::Exec(args))) => args.env,
+        _ => Vec::new(),
+    };
+    if env.is_empty() {
+        return Ok((raw_args, None));
+    }
+    // The flags end where the sandboxed command starts, so the first `env.len()` are hipc's.
+    let mut left = env.len();
+    let mut words = raw_args.into_iter();
+    let mut kept = Vec::new();
+    while let Some(word) = words.next() {
+        if left > 0 && word == "--env" {
+            left -= 1;
+            words.next();
+        } else if left > 0 && word.starts_with("--env=") {
+            left -= 1;
+        } else {
+            kept.push(word);
+        }
+    }
+
+    let nonce = hippius::new_idempotency_key().map_err(|err| err.message().to_owned())?;
+    let file = EnvFile {
+        dir: base.join(format!("hipc-mcp-env-{nonce}")),
+    };
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&file.dir)
+        .map_err(|err| format!("cannot create a directory for the `--env` values: {err}"))?;
+    let path = file.dir.join("env.json");
+    // Written entry by entry, so the child refuses a name given twice as it does in `--env`.
+    let entries: Vec<String> = env
+        .iter()
+        .map(|(name, value)| format!("{}:{}", json!(name), json!(value)))
+        .collect();
+    files::write_new(&path, format!("{{{}}}", entries.join(",")).as_bytes())
+        .map_err(|_| "cannot write the `--env` values to a private file".to_owned())?;
+    kept.insert(0, format!("--env-file={}", path.display()));
+    Ok((kept, Some(file)))
 }
 
 fn validate_cli_run_command_and_args(

@@ -17,9 +17,11 @@ pub(crate) enum Auth {
     /// local desktop terminal (skipped with --no-browser, --no-input, CI, AI_AGENT, over SSH,
     /// without a non-empty DISPLAY or WAYLAND_DISPLAY on Linux, or when stderr is not a
     /// terminal), and stores the scoped personal access token once the request is approved in
-    /// the console. The code is typed there, never carried in a link. Pass --web to start the
-    /// same sign-in where nobody can be asked, such as over a pipe; --no-browser, --scopes, and
-    /// --label start it too.
+    /// the console. The code is typed there, never carried in a link. Nothing typed at the
+    /// terminal while it waits is read, and it is discarded before the command exits. A sign-in
+    /// that replaces a stored token warns that the old one stays valid until it is revoked in the
+    /// console settings. Pass --web to start the same sign-in where nobody can be asked, such as
+    /// over a pipe; --no-browser, --scopes, and --label start it too.
     ///
     /// To store a token created in the console at
     /// https://console.hippius.com/dashboard/settings instead, pass --paste at a terminal and
@@ -118,7 +120,8 @@ pub(crate) struct LoginArgs {
     /// The file holding the token, or - for stdin
     ///
     /// It is read only as a regular file, never through a symlink; /dev/stdin and <(...) are
-    /// refused, so pass - for stdin.
+    /// refused, so pass - for stdin. A file the group or others may read is used, with a
+    /// warning.
     #[arg(long, value_name = "PATH")]
     pub(crate) token_file: Option<PathBuf>,
     /// Paste a console API token at a hidden terminal prompt instead of signing in through

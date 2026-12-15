@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
+use crate::phrase::quote_path;
 use crate::private_file::{Guarded, PrivateFile};
 use crate::secret::clear_owned;
 
@@ -64,6 +65,50 @@ pub(crate) fn load_private_object(
         Ok(UniqueObject::Repeated) => Err(ObjectProblem::Repeated),
         Err(_) => Err(ObjectProblem::NotAnObject),
     })
+}
+
+/// [`load_private_object`] of a file whose every value is a string, in the file's order, every
+/// value cleared when dropped. `entry` is what a name stands for, such as `a secret`, and
+/// `quote_name` gives a name as a message may show it.
+///
+/// # Errors
+///
+/// As [`load_private_object`]'s, and `usage` with `hint` for a file that is not one JSON object of
+/// distinct names to strings. No message holds a value.
+pub(crate) fn load_private_texts(
+    path: &Path,
+    guarded: Guarded,
+    (entry, hint): (&str, &str),
+    quote_name: fn(&str) -> String,
+) -> Result<Vec<(String, Zeroizing<String>)>> {
+    let refuse = |problem: &str| {
+        Error::usage(
+            format!("{} {} {problem}", guarded.what, quote_path(path)),
+            hint,
+        )
+    };
+    let mut file = load_private_object(path, guarded, hint)?
+        .map_err(|problem| refuse(&problem.describe(entry)))?;
+    let mut texts = Vec::with_capacity(file.len());
+    let mut not_text = None;
+    for (name, value) in std::mem::take(&mut *file) {
+        match value {
+            Value::String(text) => texts.push((name, Zeroizing::new(text))),
+            // Every string is still taken, so each is cleared on the way out, and so is
+            // anything else.
+            other => {
+                clear_owned(other);
+                not_text = not_text.or(Some(name));
+            }
+        }
+    }
+    if let Some(name) = not_text {
+        return Err(refuse(&format!(
+            "sets {} to something other than a string",
+            quote_name(&name)
+        )));
+    }
+    Ok(texts)
 }
 
 /// The file as a JSON object, or the fact that it names a field twice. Any other JSON value is

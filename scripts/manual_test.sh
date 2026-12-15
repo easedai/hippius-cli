@@ -1237,6 +1237,8 @@ scenario_s3() {
   step read net "Read the S3 subscription" "see the plan in use, or pay as you go" \
     -- hipc --output text s3 subscription get
   step read net "List the buckets" "see the account's buckets" -- hipc --output text s3 buckets list
+  step read net "Read daily bucket usage" "see daily per-bucket storage and cost" \
+    -- hipc --output text s3 buckets usage --limit 10
   step read net "List the buckets as JSON" "take a bucket name to list its objects" \
     -- hipc --json s3 buckets list
   first_bucket="$(pick "<first-bucket>" "$bucket" '.items[0] | row_name')"
@@ -2916,7 +2918,8 @@ sandbox_dry_runs() {
     -- hipc --output text sandbox delete "$sandbox" --yes --dry-run
   step dry-run ok "Preview verifying a receipt" \
     "see what a verification reads; it runs on this machine and sends nothing in any case" \
-    -- hipc --output text sandbox verify-receipt --receipt-file "$H/receipt.json" --dry-run
+    -- hipc --output text sandbox verify-receipt --receipt-file "$H/receipt.json" \
+    --expected-owner-pk 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --dry-run
 }
 
 # The spend tier's sandbox: the smallest flavor, with a lifetime of SANDBOX_TTL seconds, so

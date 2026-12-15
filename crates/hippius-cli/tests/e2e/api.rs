@@ -2682,7 +2682,7 @@ fn a_support_write_with_an_access_key_or_a_split_token_is_refused() {
 /// A support write through `hipc api` (any method but `GET` and `HEAD` under `/api/support/`)
 /// is refused, as `hipc support tickets create` and `reply` are, when its body holds
 /// `HIPPIUS_TOKEN` or a stored token: as written, inside a key or a nested array, or behind a
-/// `\u` escape. A dry run and `--yes` included, nothing is sent, and the refusal
+/// `\u` or `%XX` escape. A dry run and `--yes` included, nothing is sent, and the refusal
 /// quotes neither the body nor the path. A body with no token, or another route, is sent.
 #[test]
 fn a_support_ticket_write_that_holds_a_token_is_refused() {
@@ -2707,6 +2707,7 @@ fn a_support_ticket_write_that_holds_a_token_is_refused() {
         json!({ stored.to_owned(): "x" }).to_string(),
         json!({ "attachments": [1, ["note", format!("tok {stored}")]] }).to_string(),
         format!(r#"{{"body":"{escaped}"}}"#),
+        json!({ "body": stored.replace('_', "%5F") }).to_string(),
     ];
     let routes = [
         ("POST", "/support/tickets/"),

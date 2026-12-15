@@ -14,10 +14,14 @@ const FAKE_HIPC = `#!/usr/bin/env node
 const fs = require("node:fs");
 const logPath = process.env.FAKE_HIPC_LOG;
 const args = process.argv.slice(2);
+const envFile = args.find((a) => a.startsWith("--env-file="))?.slice("--env-file=".length) ?? null;
 fs.appendFileSync(logPath, JSON.stringify({
   argv: args,
   hasToken: Boolean(process.env.HIPPIUS_TOKEN),
   tokenOrigin: process.env.HIPPIUS_TOKEN_ORIGIN || null,
+  envFile,
+  envMode: envFile && fs.statSync(envFile).mode & 0o777,
+  env: envFile && JSON.parse(fs.readFileSync(envFile, "utf8")),
 }) + "\\n");
 
 const idx = args.indexOf("sandbox");
@@ -179,6 +183,37 @@ if (sub === "create") {
 }
 `;
 
+test("env values go in a private file that is removed", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hipc-ts-sdk-env-"));
+  const logPath = path.join(tmpDir, "calls.jsonl");
+  const binPath = path.join(tmpDir, "fake-hipc.js");
+  fs.writeFileSync(binPath, FAKE_HIPC, { mode: 0o700 });
+  process.env.FAKE_HIPC_LOG = logPath;
+  try {
+    const env = { API_SECRET: "top_secret", TEXT: 'two\nlines "\u00e9"' };
+    const sbx = await Sandbox.create({ hipcBin: binPath, env });
+    await sbx.exec(["true"], { env });
+    await sbx.execDetach(["true"], { env });
+    await assert.rejects(sbx.exec(["fail-cmd"], { env }), HipcError);
+    await sbx.exec(["true"], { env: {} });
+
+    const calls = fs.readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const without = calls.pop();
+    assert.equal(calls.length, 4);
+    for (const call of calls) {
+      assert.ok(!JSON.stringify(call.argv).includes("top_secret"));
+      assert.ok(!call.argv.some((arg) => arg.startsWith("--env=")));
+      assert.deepEqual(call.env, env);
+      assert.equal(call.envMode, 0o600);
+      assert.ok(!fs.existsSync(path.dirname(call.envFile)));
+    }
+    assert.equal(without.envFile, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    delete process.env.FAKE_HIPC_LOG;
+  }
+});
+
 test("Sandbox TypeScript SDK covers lifecycle, jobs, files, receipts, AsyncDisposable, and token hygiene", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hipc-ts-sdk-"));
   const logPath = path.join(tmpDir, "calls.jsonl");
@@ -294,6 +329,7 @@ test("Sandbox TypeScript SDK covers lifecycle, jobs, files, receipts, AsyncDispo
     });
     assert.equal(verdict.verified, true);
     assert.equal(verdict.product, "Genoa");
+    await assert.rejects(Sandbox.verifyReceipt("rcpt.json", { hipcBin: binPath }), TypeError);
 
     // Fallback id, string command shell mode, direct + ownerKeyFile flags, and input validation
     assert.throws(() => new Sandbox({ sandbox_id: "" }), TypeError);
