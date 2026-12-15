@@ -3,8 +3,8 @@
 #
 # The formula is named `hippius`, as the command it installs is, so `brew install
 # thenervelab/tap/hippius` installs it. It replaces the tap's `hipc` formula, the command's name
-# up to 0.28.0; the tap's formula_renames.json, kept by hand there, is what moves an installed
-# `hipc` onto it, and the caveats name the new command. The description is written here, not
+# up to 0.28.0; the tap's formula_renames.json, which the release workflow keeps, is what moves
+# an installed `hipc` onto it, and the caveats name the new command. The description is written here, not
 # read from Cargo.toml, so that it passes Homebrew's audit (at most 80 characters, no leading
 # formula name).
 #

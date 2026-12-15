@@ -323,9 +323,15 @@ jobs:
           git add Formula/hippius.rb
           # The tap is shared, so only this tool's own formulas are touched: hippius.rb, and
           # the two names its releases used before, hip.rb and hipc.rb, which are removed so no
-          # stale formula stays beside it. A missing one is a no-op. The rename of an installed
-          # hipc is an entry in the tap's formula_renames.json, kept there by hand.
+          # stale formula stays beside it. A missing one is a no-op.
           git rm --quiet --ignore-unmatch Formula/hip.rb Formula/hipc.rb
+          # Homebrew moves an installed hipc to hippius only through this entry of the tap's
+          # formula_renames.json (https://docs.brew.sh/Rename-A-Formula); without it a user of
+          # hipc gets no upgrade. The other entries of the shared tap are kept as they are.
+          [ -f formula_renames.json ] || echo '{}' > formula_renames.json
+          jq -S '. + {"hipc": "hippius"}' formula_renames.json > "${RUNNER_TEMP}/formula_renames.json"
+          cp "${RUNNER_TEMP}/formula_renames.json" formula_renames.json
+          git add formula_renames.json
           if git diff --cached --quiet; then
             echo "Formula/hippius.rb is already at ${TAG}"
             exit 0

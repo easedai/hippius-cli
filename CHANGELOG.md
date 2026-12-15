@@ -13,6 +13,8 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - **Breaking:** the command, and the binary in every release, is now `hippius`, renamed from `hipc`.
+- **Breaking:** the installer's variables are renamed with no fallback: `HIPC_INSTALL_*` is now `HIPPIUS_INSTALL_*` (`_DIR`, `_REQUIRE_COSIGN`, `_REQUIRE_SIGNATURE`, `_SKIP_SIGNATURE`, `_BASE_URL`, `_ALLOW_BASE_URL`). A CI job that still sets `HIPC_INSTALL_REQUIRE_COSIGN=1` is no longer enforcing the signature check: the installer ignores the old name and, with no `cosign` on `PATH`, only warns and falls back to `SHA256SUMS` over HTTPS. Rename it to `HIPPIUS_INSTALL_REQUIRE_COSIGN` before updating.
+- The release workflow writes `{"hipc": "hippius"}` into the tap's `formula_renames.json`, so `brew update` moves an installed `hipc` onto the `hippius` formula.
 - The check of support ticket text (`hippius support tickets create` and `reply`, an attachment, and `hippius api` writes under `/api/support/`) also knows an API token or an access key written with `%XX`, `\uXXXX`, or `\n` escapes, as in a URL or a line of JSON, and refuses it with `usage`.
 - The docs install the Python SDK from the release tag (`hippius-cli.git@v0.28.0#subdirectory=sdk/python`) and the source install (`--tag v0.28.0`) instead of the newest commit, and a test keeps the tag at the version of the release.
 

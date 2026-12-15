@@ -65,6 +65,9 @@ fn the_formula_is_hippius_and_installs_hippius() {
     for line in [
         r#"cp "${RUNNER_TEMP}/hippius.rb" Formula/hippius.rb"#,
         "git add Formula/hippius.rb",
+        // The rename of an installed hipc is this entry of the tap's formula_renames.json.
+        r#"jq -S '. + {"hipc": "hippius"}' formula_renames.json > "${RUNNER_TEMP}/formula_renames.json""#,
+        "git add formula_renames.json",
     ] {
         assert!(
             lines.contains(&line),
