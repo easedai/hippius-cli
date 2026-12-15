@@ -329,7 +329,7 @@ fn create_with_connect(
     args: &SandboxCreate,
     connect: &AgentConnect<'_>,
 ) -> Result<Printed> {
-    let env = build_env_map(&args.env)?;
+    let env = build_env_map(&args.env, &args.env_file)?;
     let key_file = args.owner_key_file.as_deref();
     // With no key file yet, the real run generates the key, so a dry run cannot know its
     // public half and names a placeholder rather than a key nobody will send.
@@ -438,7 +438,7 @@ fn deliver_create_env(
                 .map_err(|err| err.after_write(ready_doc.clone()))?;
         let Some(id) = view.resolved_id().map(str::to_owned) else {
             return Err(Error::internal(
-                "the ready sandbox document has no `sandbox_id`, so `--env` secrets could not be \
+                "the ready sandbox document has no `sandbox_id`, so the environment could not be \
                  delivered",
             )
             .after_write(ready_doc.clone()));
@@ -672,7 +672,7 @@ fn exec_with_connect(
     args: &SandboxExec,
     connect: &AgentConnect<'_>,
 ) -> Result<Printed> {
-    let env = build_env_map(&args.env)?;
+    let env = build_env_map(&args.env, &args.env_file)?;
     let (cmd_exe, cmd_args): (String, Vec<String>) = if args.shell {
         let joined = args.cmd.join(" ");
         validate_shell_cmd(&joined)?;
@@ -1036,24 +1036,35 @@ fn with_not_ready_hint(error: Error, view: &SandboxView, id: &SandboxId) -> Erro
     error.with_hint(hint)
 }
 
-fn build_env_map(pairs: &[(String, String)]) -> Result<BTreeMap<String, String>> {
+/// The environment of `--env` and of the files `--env-file` names. A name given twice is refused,
+/// wherever the two are, so neither flag overrides the other.
+fn build_env_map(
+    pairs: &[(String, String)],
+    files: &[PathBuf],
+) -> Result<BTreeMap<String, String>> {
+    let mut pairs = pairs.to_vec();
+    for file in files {
+        let entries = hippius::load_env_file(file, "--env-file")?;
+        let entries = entries.into_iter();
+        pairs.extend(entries.map(|(key, mut value)| (key, std::mem::take(&mut *value))));
+    }
     if pairs.len() > MAX_ENV_ENTRIES {
         return Err(Error::usage(
             format!(
-                "`--env` is given {} times, and a sandbox accepts at most {MAX_ENV_ENTRIES} \
-                 environment entries",
+                "`--env` and `--env-file` give {} environment entries, and a sandbox accepts at \
+                 most {MAX_ENV_ENTRIES}",
                 pairs.len()
             ),
-            format!("pass at most {MAX_ENV_ENTRIES} `--env` entries"),
+            format!("pass at most {MAX_ENV_ENTRIES} environment entries"),
         ));
     }
     let mut env = BTreeMap::new();
     let mut total_bytes = 0_usize;
     for (key, value) in pairs {
-        if env.contains_key(key) {
+        if env.contains_key(&key) {
             return Err(Error::usage(
                 format!("the environment variable `{key}` is given more than once"),
-                format!("pass `--env {key}=...` once"),
+                format!("give `{key}` once, in `--env` or in one `--env-file`"),
             ));
         }
         total_bytes = total_bytes
@@ -1062,13 +1073,13 @@ fn build_env_map(pairs: &[(String, String)]) -> Result<BTreeMap<String, String>>
         if total_bytes > MAX_ENV_BYTES {
             return Err(Error::usage(
                 format!(
-                    "the `--env` entries exceed `{MAX_ENV_BYTES}` bytes in total, the most the \
-                     sandbox agent accepts"
+                    "the environment entries exceed `{MAX_ENV_BYTES}` bytes in total, the most \
+                     the sandbox agent accepts"
                 ),
-                "shorten the `--env` values, or copy large inputs as a file with `hipc sandbox cp`",
+                "shorten the values, or copy large inputs as a file with `hipc sandbox cp`",
             ));
         }
-        env.insert(key.clone(), value.clone());
+        env.insert(key, value);
     }
     Ok(env)
 }
@@ -1168,17 +1179,20 @@ mod tests {
         let too_many: Vec<(String, String)> = (0..65)
             .map(|i| (format!("K_{i}"), "1".to_owned()))
             .collect();
-        assert_eq!(build_env_map(&too_many).unwrap_err().code(), Code::Usage);
+        assert_eq!(
+            build_env_map(&too_many, &[]).unwrap_err().code(),
+            Code::Usage
+        );
 
         let dup = vec![
             ("FOO".to_owned(), "1".to_owned()),
             ("FOO".to_owned(), "2".to_owned()),
         ];
-        let dup_err = build_env_map(&dup).unwrap_err();
+        let dup_err = build_env_map(&dup, &[]).unwrap_err();
         assert!(dup_err.message().contains("`FOO` is given more than once"));
 
         let huge = vec![("BIG".to_owned(), "x".repeat(MAX_ENV_BYTES))];
-        assert_eq!(build_env_map(&huge).unwrap_err().code(), Code::Usage);
+        assert_eq!(build_env_map(&huge, &[]).unwrap_err().code(), Code::Usage);
 
         assert!(validate_shell_cmd("   ").is_err());
         assert!(validate_shell_cmd(&"x".repeat(MAX_CMD_BYTES + 1)).is_err());
@@ -1754,6 +1768,7 @@ mod tests {
             region: None,
             ttl: None,
             env: vec![("SECRET".to_owned(), "val".to_owned())],
+            env_file: Vec::new(),
             idempotency_key: Some("idem-create-1".to_owned()),
             wait: false,
             no_wait: false,
@@ -1779,6 +1794,7 @@ mod tests {
             cwd: Some("/workspace".to_owned()),
             timeout: Some(10),
             env: Vec::new(),
+            env_file: Vec::new(),
             owner_key_file: Some(owner_key_path.clone()),
             cmd: vec!["echo".to_owned(), "ok".to_owned()],
         };
@@ -2214,6 +2230,7 @@ mod tests {
             region: None,
             ttl: None,
             env: vec![("SECRET".to_owned(), "val".to_owned())],
+            env_file: Vec::new(),
             idempotency_key: None,
             wait: false,
             no_wait: false,
@@ -2238,6 +2255,7 @@ mod tests {
             cwd: None,
             timeout: Some(10),
             env: Vec::new(),
+            env_file: Vec::new(),
             owner_key_file: Some(owner_key_path.clone()),
             cmd: vec!["true".to_owned()],
         };
@@ -2464,7 +2482,7 @@ mod tests {
                 let req: Value = serde_json::from_slice(body).unwrap();
                 let out: &[u8] = match req["cmd"].as_str().unwrap_or_default() {
                     "realpath" => b"/workspace/large.bin\n",
-                    "stat" => b"6:644:regular file\n",
+                    "stat" => b"6:regular file\n",
                     _ => b"chunk!",
                 };
                 let l1 = format!("{{\"type\":\"stdout\",\"data_b64\":\"{}\"}}\n", to_b64(out));
@@ -2587,6 +2605,7 @@ mod tests {
             },
             cwd: Some("/workspace".to_owned()),
             env: Vec::new(),
+            env_file: Vec::new(),
             timeout: None,
             shell: false,
             detach: true,
@@ -2751,6 +2770,7 @@ mod tests {
             remote_port: Some(8000),
             bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
             max_connections: Some(3),
+            allow_host: Vec::new(),
             direct: true,
             owner_key_file: Some(owner_key_path.clone()),
         };

@@ -204,31 +204,73 @@ impl Input<'_> {
         self.open_file(path, dash).map(Opened::File)
     }
 
-    /// Opens a regular local file without accepting `-` for stdin, never following a symlink as
-    /// the final file name (`O_NOFOLLOW`) while allowing symlinked ancestor directories such as
-    /// `/tmp` and `$TMPDIR` (`/var/folders/...`) on macOS, and refusing the hipc config file,
-    /// sandbox owner key file, VM SSH private key, and AWS CLI files even through a symlinked
-    /// parent directory or concurrent atomic rename.
-    pub(crate) fn open_regular_file(&self) -> Result<std::fs::File> {
-        self.open_file_filtered(self.path, Dash::File, false)
+    /// Opens a regular local file whose bytes are sent away, without accepting `-` for stdin. A
+    /// symlink as the file name is refused, and one earlier in the path too, unless the system made
+    /// it, such as `/tmp` and `/var` on macOS ([`hippius::resolve_system_links`]). The hipc config
+    /// file, the sandbox owner key files (the default one and `owner_key_file`, which
+    /// `--owner-key-file` names), the VM SSH private key, and the AWS CLI files are refused by
+    /// path and by inode.
+    pub(crate) fn open_upload_source(
+        &self,
+        owner_key_file: Option<&Path>,
+    ) -> Result<std::fs::File> {
+        let resolved = hippius::resolve_system_links(&from_working_dir(self.path))
+            .map_err(|link| self.through_a_link(&link))?;
+        let mut stores = secret_store_paths();
+        stores.extend(owner_key_file.map(|path| {
+            (
+                path.to_owned(),
+                "the sandbox owner key file `--owner-key-file` names, which signs sandbox mTLS \
+                 sessions",
+            )
+        }));
+        self.open_file_except(&resolved, Dash::File, &stores)
     }
 
-    /// [`Input::open_regular_file`] for `--identity-file` and `--ssh-identity-file`, permitting
+    /// The refusal of a path that goes through the symlink `link`. The hint names the file the path
+    /// leads to, so a caller who means that file can pass it.
+    fn through_a_link(&self, link: &Path) -> Error {
+        let dir = self.path.parent().unwrap_or(link);
+        match std::fs::canonicalize(dir) {
+            Ok(dir) => Error::usage(
+                format!(
+                    "{} goes through the symlink {}, and of the links in a path only the \
+                     system's own, such as `/tmp` on macOS, are followed",
+                    self.name(),
+                    phrase::quote(link.display())
+                ),
+                format!(
+                    "to send the file it leads to, pass {} to `{}`",
+                    phrase::quote(
+                        dir.join(self.path.file_name().unwrap_or_default())
+                            .display()
+                    ),
+                    self.flag
+                ),
+            ),
+            Err(error) => self.unreadable(&error),
+        }
+    }
+
+    /// Opens a regular file for `--identity-file` and `--ssh-identity-file`, permitting
     /// `~/.config/hippius/vm_ssh/id_ed25519` while still refusing the hipc config file, sandbox
     /// owner key, seal vault/state files, and AWS CLI files.
     pub(crate) fn open_regular_file_for_vm_ssh_identity(&self) -> Result<std::fs::File> {
-        self.open_file_filtered(self.path, Dash::File, true)
+        let mut stores = secret_store_paths();
+        stores.retain(|(_, desc)| *desc != VM_SSH_PRIVATE_KEY_STORE);
+        self.open_file_except(self.path, Dash::File, &stores)
     }
 
     fn open_file(&self, path: &Path, dash: Dash) -> Result<std::fs::File> {
-        self.open_file_filtered(path, dash, false)
+        self.open_file_except(path, dash, &secret_store_paths())
     }
 
-    fn open_file_filtered(
+    /// Opens the regular file at `path`, refusing each of `stores`.
+    fn open_file_except(
         &self,
         path: &Path,
         dash: Dash,
-        allow_vm_ssh_key: bool,
+        stores: &[(PathBuf, &'static str)],
     ) -> Result<std::fs::File> {
         let hint = || match dash {
             Dash::Stdin => format!("pass a regular file to `{}`, or `-` for stdin", self.flag),
@@ -237,11 +279,7 @@ impl Input<'_> {
         // Snapshot secret-store `(dev, ino)` pairs BEFORE opening `path` so a concurrent atomic
         // config rewrite between `open` and the post-open check cannot let a hard link to the
         // replaced secret-bearing inode slip through.
-        let mut stores = secret_store_paths();
-        if allow_vm_ssh_key {
-            stores.retain(|(_, desc)| *desc != VM_SSH_PRIVATE_KEY_STORE);
-        }
-        let pre_inodes = snapshot_store_inodes(&stores);
+        let pre_inodes = snapshot_store_inodes(stores);
         let file = hippius::open_regular(path).map_err(|e| match e {
             hippius::OpenRegularError::Symlink => Error::usage(
                 format!(
@@ -256,7 +294,7 @@ impl Input<'_> {
             hippius::OpenRegularError::Io(e) => self.unreadable(&e),
         })?;
         self.refuse_secret_store_with(
-            &stores,
+            stores,
             &pre_inodes,
             Some(path),
             file.metadata().ok().as_ref(),
@@ -492,6 +530,19 @@ impl Input<'_> {
             format!("pass a JSON file to `{}`", self.flag),
         )
     }
+}
+
+/// `path`, relative to the working directory when it lies in `$PWD` and `$PWD` names that
+/// directory: a shell keeps in `$PWD` the symlinks the user changed directory through, and a file
+/// named as `$PWD/<file>` is the one `<file>` names.
+fn from_working_dir(path: &Path) -> PathBuf {
+    let id = |dir: &Path| std::fs::metadata(dir).map(|m| (m.dev(), m.ino())).ok();
+    let dot = Path::new(".");
+    context::env_os("PWD")
+        .map(PathBuf::from)
+        .filter(|pwd| id(pwd).is_some_and(|pwd| Some(pwd) == id(dot)))
+        .and_then(|pwd| path.strip_prefix(pwd).ok().map(|rest| dot.join(rest)))
+        .unwrap_or_else(|| path.to_owned())
 }
 
 const VM_SSH_PRIVATE_KEY_STORE: &str =
@@ -1286,84 +1337,55 @@ mod tests {
     }
 
     #[test]
-    fn open_regular_file_allows_macos_symlinked_ancestors_and_refuses_leaf_symlinks() {
+    fn an_upload_source_goes_through_no_symlink_of_a_user_and_is_never_an_owner_key_file() {
         let base = std::fs::canonicalize(std::env::temp_dir()).expect("system temp_dir exists");
-        let dir = base.join(format!("hipc-macos-tmp-{}", std::process::id()));
+        let dir = base.join(format!("hipc-upload-source-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
-        let private_tmp = dir.join("private").join("tmp");
-        let private_var = dir.join("private").join("var").join("folders").join("T");
-        std::fs::create_dir_all(&private_tmp).unwrap();
-        std::fs::create_dir_all(&private_var).unwrap();
-        std::fs::write(private_tmp.join("test30m.bin"), b"macos-tmp-bytes").unwrap();
-        std::fs::write(private_var.join("tmpdir.bin"), b"macos-var-bytes").unwrap();
-        let config_path = dir.join("config.toml");
-        std::fs::write(&config_path, b"token = \"secret\"\n").unwrap();
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::write(dir.join("real/data.bin"), b"bytes").unwrap();
+        std::fs::write(dir.join("real/owner.key"), b"seed").unwrap();
+        std::fs::hard_link(dir.join("real/owner.key"), dir.join("real/copy")).unwrap();
+        std::os::unix::fs::symlink("real", dir.join("link")).unwrap();
+        std::os::unix::fs::symlink("data.bin", dir.join("real/leaf.bin")).unwrap();
+        std::os::unix::fs::symlink("missing", dir.join("dangling")).unwrap();
 
-        let tmp_link = dir.join("tmp");
-        let var_link = dir.join("var");
-        std::os::unix::fs::symlink(dir.join("private").join("tmp"), &tmp_link).unwrap();
-        std::os::unix::fs::symlink(dir.join("private").join("var"), &var_link).unwrap();
-        std::os::unix::fs::symlink("test30m.bin", private_tmp.join("leaf.bin")).unwrap();
+        let key = dir.join("real/owner.key");
+        let open = |name: &str, key: Option<&Path>| {
+            let path = dir.join(name);
+            let input = Input {
+                path: &path,
+                flag: "<SRC>",
+                what: "file to upload",
+            };
+            input.open_upload_source(key)
+        };
+        let mut text = String::new();
+        open("real/data.bin", Some(&key))
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "bytes");
+        // Without the flag nothing says the file is a key.
+        assert!(open("real/owner.key", None).is_ok());
 
-        let via_tmp = tmp_link.join("test30m.bin");
-        let mut opened_tmp = (Input {
-            path: &via_tmp,
-            flag: "<SRC>",
-            what: "file to upload",
-        })
-        .open_regular_file()
-        .unwrap();
-        let mut tmp_text = String::new();
-        opened_tmp.read_to_string(&mut tmp_text).unwrap();
-        assert_eq!(tmp_text, "macos-tmp-bytes");
+        let linked = open("link/data.bin", None).unwrap_err();
+        let hint = linked.hint().unwrap();
+        let real = dir.join("real/data.bin");
+        assert!(linked.message().contains("goes through the symlink"));
+        assert!(hint.contains(&real.display().to_string()), "{hint}");
 
-        let via_var = var_link.join("folders").join("T").join("tmpdir.bin");
-        let mut opened_var = (Input {
-            path: &via_var,
-            flag: "<SRC>",
-            what: "file to upload",
-        })
-        .open_regular_file()
-        .unwrap();
-        let mut var_text = String::new();
-        opened_var.read_to_string(&mut var_text).unwrap();
-        assert_eq!(var_text, "macos-var-bytes");
-
-        let via_leaf = tmp_link.join("leaf.bin");
-        let leaf_err = (Input {
-            path: &via_leaf,
-            flag: "<SRC>",
-            what: "file to upload",
-        })
-        .open_regular_file()
-        .unwrap_err();
-        assert_eq!(leaf_err.code(), Code::Usage);
-        assert!(
-            leaf_err
-                .message()
-                .contains("is a symlink, and a symlink is never followed")
-        );
-
-        let stores = vec![(config_path, "the hipc config file, which holds the token")];
-        let sneaky_dir = tmp_link.join("sneaky-cfg");
-        std::os::unix::fs::symlink(&dir, &sneaky_dir).unwrap();
-        let sneaky_cfg = sneaky_dir.join("config.toml");
-        let opened_cfg = std::fs::File::open(&sneaky_cfg).unwrap();
-        let sneaky_err = (Input {
-            path: &sneaky_cfg,
-            flag: "<SRC>",
-            what: "file to upload",
-        })
-        .refuse_secret_store_with(
-            &stores,
-            &[],
-            Some(&sneaky_cfg),
-            Some(&opened_cfg.metadata().unwrap()),
-        )
-        .unwrap_err();
-        assert_eq!(sneaky_err.code(), Code::Usage);
-        assert!(sneaky_err.message().contains("the hipc config file"));
-
+        for (name, key, why) in [
+            ("link/owner.key", None, "goes through the symlink"),
+            ("dangling/data.bin", None, "it does not exist"),
+            ("real/leaf.bin", None, "is a symlink, and a symlink is"),
+            ("real/owner.key", Some(key.as_path()), "`--owner-key-file`"),
+            ("real/copy", Some(key.as_path()), "`--owner-key-file`"),
+        ] {
+            let refused = open(name, key).unwrap_err();
+            assert_eq!(refused.code(), Code::Usage, "{name}");
+            let message = refused.message();
+            assert!(message.contains(why), "{name}: {message}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

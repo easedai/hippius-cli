@@ -1348,7 +1348,7 @@ with tarfile.open(out, 'w:gz') as tf:
                         } else if body_str.contains("\"realpath\"") {
                             (0, format!("{SAMPLE_GUEST_ARCHIVE}\n"))
                         } else if body_str.contains("\"stat\"") {
-                            (0, format!("{}:600:regular file\n", archive_bytes.len()))
+                            (0, format!("{}:regular file\n", archive_bytes.len()))
                         } else if body_str.contains("\"dd\"") {
                             let dd_payload = format!(
                                 "{{\"type\":\"stdout\",\"data_b64\":\"{}\"}}\n{{\"type\":\"done\",\"exit_code\":0,\"timed_out\":false,\"duration_ms\":1}}\n",

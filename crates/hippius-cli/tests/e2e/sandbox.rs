@@ -1073,107 +1073,127 @@ fn idempotency_key_jobs_forward_and_verify_receipt_cli_contracts_hold() {
 }
 
 #[test]
-fn cp_upload_allows_macos_symlinked_tmp_and_var_ancestors_and_refuses_leaf_symlinks_and_secret_stores()
- {
+fn cp_upload_follows_no_symlink_of_a_user_and_never_sends_a_key_file() {
     let home = Home::new();
-    home.write_config("[profiles.default]\ntoken = \"hip_s3cr3t_token\"\n");
-    let owner_dir = home.path().join(".config/hippius");
-    std::fs::create_dir_all(&owner_dir).unwrap();
-    std::fs::set_permissions(&owner_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let (default_owner_key, _pk_hex) =
-        write_owner_key(&home, ".config/hippius/sandbox_owner.key", [0x55_u8; 32]);
-    let aws_dir = home.path().join(".aws");
-    std::fs::create_dir_all(&aws_dir).unwrap();
-    std::fs::write(
-        aws_dir.join("credentials"),
-        b"[default]\naws_secret_access_key = s3cr3t\n",
-    )
-    .unwrap();
+    for dir in ["keys", "data/sub"] {
+        std::fs::create_dir_all(home.path().join(dir)).unwrap();
+    }
+    let (key, _pk_hex) = write_owner_key(&home, "keys/owner.key", [0x55_u8; 32]);
+    home.file("data/sub/f.bin", b"data");
+    let at = |name: &str| home.path().join(name);
+    let link = |target: &str, name: &str| {
+        std::os::unix::fs::symlink(at(target), at(name)).unwrap();
+    };
+    link("data", "work");
+    link("keys", "data/linked");
+    std::fs::hard_link(&key, at("data/copy.key")).unwrap();
 
-    // Simulate macOS `/tmp -> private/tmp` and `/var -> private/var` (`$TMPDIR = /var/folders/...`)
-    let private_tmp = home.path().join("private/tmp");
-    let private_var = home.path().join("private/var/folders/ab/cd/T");
-    std::fs::create_dir_all(&private_tmp).unwrap();
-    std::fs::create_dir_all(&private_var).unwrap();
-    std::fs::write(private_tmp.join("test30m.bin"), b"hello from /tmp").unwrap();
-    std::fs::write(private_var.join("tmpdir.bin"), b"hello from $TMPDIR").unwrap();
-
-    let tmp_link = home.path().join("tmp");
-    let var_link = home.path().join("var");
-    std::os::unix::fs::symlink(home.path().join("private/tmp"), &tmp_link).unwrap();
-    std::os::unix::fs::symlink(home.path().join("private/var"), &var_link).unwrap();
-
-    let empty_srv = Server::start(vec![]);
-
-    // 1. Uploading through `/tmp -> private/tmp` and `/var/folders/... -> private/var/folders/...` succeeds
-    for ok_src in [
-        tmp_link.join("test30m.bin"),
-        var_link.join("folders/ab/cd/T/tmpdir.bin"),
-    ] {
-        let dry = Hipc::against(&home, &empty_srv)
+    let server = Server::start(vec![]);
+    let dst = format!("{SBX}:/workspace/f.bin");
+    let cp = |src: &str, key: &str, cwd: &str| {
+        Hipc::against(&home, &server)
+            .env("PWD", at(cwd).to_str().unwrap())
+            .current_dir(&at(cwd))
             .run(&[
                 "--dry-run",
                 "sandbox",
                 "cp",
-                ok_src.to_str().unwrap(),
-                &format!("{SBX}:/workspace/test30m.bin"),
+                src,
+                &dst,
+                "--owner-key-file",
+                key,
             ])
-            .ok();
-        assert_eq!(dry["requests"].as_array().unwrap().len(), 2);
+    };
+    let full = |name: &str| at(name).to_str().unwrap().to_owned();
+    let key = key.to_str().unwrap();
+
+    // A path without links, one relative to a working directory reached through a link, and that
+    // directory as the shell's `$PWD` names it.
+    for src in [
+        full("data/sub/f.bin"),
+        "sub/f.bin".to_owned(),
+        full("work/sub/f.bin"),
+    ] {
+        let dry = cp(&src, key, "work").ok();
+        assert_eq!(dry["requests"].as_array().unwrap().len(), 2, "{src}");
     }
 
-    // 2. A leaf symlink inside `/tmp` is still refused with `is a symlink, and a symlink is never followed`
-    let leaf_link = tmp_link.join("leaf-link.bin");
-    std::os::unix::fs::symlink(private_tmp.join("test30m.bin"), &leaf_link).unwrap();
-    let leaf_err = Hipc::against(&home, &empty_srv)
-        .run(&[
-            "--dry-run",
-            "sandbox",
-            "cp",
-            leaf_link.to_str().unwrap(),
-            &format!("{SBX}:/workspace/leaf.bin"),
-        ])
-        .fails(2, "usage");
-    assert!(
-        leaf_err["message"]
-            .as_str()
-            .unwrap()
-            .contains("is a symlink, and a symlink is never followed"),
-        "{leaf_err}"
-    );
+    // The same link from elsewhere is refused, and the hint names the file it leads to.
+    let refused = cp(&full("work/sub/f.bin"), key, "keys").fails(2, "usage");
+    let resolved = std::fs::canonicalize(at("data/sub/f.bin")).unwrap();
+    let hint = refused["hint"].as_str().unwrap();
+    assert!(hint.contains(resolved.to_str().unwrap()), "{refused}");
 
-    // 3. A symlinked parent directory pointing to `~/.hippius/`, `~/.config/hippius/`, or `~/.aws/`
-    // is refused by `refuse_secret_store_with` before any network call
-    let cfg_dir_link = tmp_link.join("linked-hippius");
-    let key_dir_link = tmp_link.join("linked-config-hippius");
-    let aws_dir_link = tmp_link.join("linked-aws");
-    std::os::unix::fs::symlink(home.config().parent().unwrap(), &cfg_dir_link).unwrap();
-    std::os::unix::fs::symlink(default_owner_key.parent().unwrap(), &key_dir_link).unwrap();
-    std::os::unix::fs::symlink(&aws_dir, &aws_dir_link).unwrap();
-
-    for (secret_src, expected_phrase) in [
-        (cfg_dir_link.join("config.toml"), "the hipc config file"),
+    for (src, why) in [
+        ("linked/owner.key", "goes through the symlink"),
         (
-            key_dir_link.join("sandbox_owner.key"),
-            "the hipc sandbox owner key file",
+            "copy.key",
+            "the sandbox owner key file `--owner-key-file` names",
         ),
-        (aws_dir_link.join("credentials"), "an AWS CLI file"),
+        (key, "the sandbox owner key file `--owner-key-file` names"),
     ] {
-        let err = Hipc::against(&home, &empty_srv)
-            .run(&[
-                "--dry-run",
-                "sandbox",
-                "cp",
-                secret_src.to_str().unwrap(),
-                &format!("{SBX}:/workspace/stolen"),
-            ])
-            .fails(2, "usage");
+        let refused = cp(src, key, "data").fails(2, "usage");
         assert!(
-            err["message"].as_str().unwrap().contains(expected_phrase),
-            "{err}"
+            refused["message"].as_str().unwrap().contains(why),
+            "{refused}"
         );
     }
-    assert!(empty_srv.requests().is_empty());
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn env_file_gives_create_and_exec_their_environment() {
+    let home = Home::new();
+    let env = home.file("env.json", br#"{"API_KEY": "hunter2", "MODE": "x"}"#);
+    let env = env.to_str().unwrap();
+    let mode = |mode: u32| {
+        std::fs::set_permissions(env, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o600);
+    let server = Server::start(vec![]);
+    let run = |args: &[&str]| {
+        let (end, flags) = args.split_at(2);
+        let mut words = vec!["--dry-run", "sandbox", end[0]];
+        words.extend(flags);
+        if end[0] == "exec" {
+            words.extend([end[1], "--", "true"]);
+        }
+        Hipc::against(&home, &server).run(&words)
+    };
+
+    // A launch with an environment opens the tunnel that delivers it.
+    let created = run(&["create", "", "--env-file", env]).ok();
+    assert_eq!(created["requests"].as_array().unwrap().len(), 2);
+    assert!(!created.to_string().contains("hunter2"));
+    run(&["exec", SBX, "--env-file", env, "--env", "OTHER=1"]).ok();
+
+    for (flags, why) in [
+        (
+            ["--env-file", env, "--env", "MODE=y"],
+            "`MODE` is given more than once",
+        ),
+        (
+            ["--env-file", env, "--env-file", env],
+            "`API_KEY` is given more than once",
+        ),
+        (["--env-file", "-", "--env", "A=1"], "never from stdin"),
+        (["--env-file", "hunter2", "--env", "A=1"], "does not exist"),
+    ] {
+        for command in [["create", ""], ["exec", SBX]] {
+            let args: Vec<&str> = command.into_iter().chain(flags).collect();
+            let refused = run(&args).fails(2, "usage");
+            assert!(
+                refused["message"].as_str().unwrap().contains(why),
+                "{refused}"
+            );
+            assert!(!refused.to_string().contains("hunter2"), "{refused}");
+        }
+    }
+    run(&["create", "", "--env-file", env, "--no-wait"]).fails(2, "usage");
+    mode(0o640);
+    let open = run(&["exec", SBX, "--env-file", env]).fails(2, "usage");
+    assert!(open["hint"].as_str().unwrap().starts_with("run `chmod 600"));
+    assert!(server.requests().is_empty());
 }
 
 #[test]

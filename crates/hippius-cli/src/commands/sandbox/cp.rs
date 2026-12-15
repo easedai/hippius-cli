@@ -166,7 +166,7 @@ fn upload(
         flag: "<SRC>",
         what: "file to upload",
     };
-    let mut file = input.open_regular_file()?;
+    let mut file = input.open_upload_source(owner_key_file)?;
     let initial_len = file.metadata().map_or(0, |m| m.len());
     check_upload_size(&input, initial_len, 0, MAX_TRANSFER_BYTES)?;
     let opts = AgentOptions {
@@ -361,7 +361,7 @@ fn verify_remote_regular_file(
     agent: &SandboxAgentClient<'_>,
     sandbox_id: &SandboxId,
     remote_path: &str,
-) -> Result<(u64, u32)> {
+) -> Result<u64> {
     if !is_confined_regular_realpath(remote_path) {
         return Err(Error::new(
             Failure::Validation,
@@ -413,7 +413,7 @@ fn verify_remote_regular_file(
 
     let stat_args = [
         "-c".to_owned(),
-        "%s:%a:%F".to_owned(),
+        "%s:%F".to_owned(),
         "--".to_owned(),
         remote_path.to_owned(),
     ];
@@ -449,9 +449,9 @@ pub(super) fn download_chunked(
     local_dst: &Path,
     chunk_bytes: usize,
 ) -> Result<Printed> {
-    let (expected_size, local_mode) = verify_remote_regular_file(agent, sandbox_id, remote_path)?;
+    let expected_size = verify_remote_regular_file(agent, sandbox_id, remote_path)?;
     let empty_env = BTreeMap::new();
-    let (dir, mut part_file, part_name, dst_file_name) = open_part_file(local_dst, local_mode)?;
+    let (dir, mut part_file, part_name, dst_file_name) = open_part_file(local_dst)?;
     let mut guard = PartFileCleanup {
         dir: &dir,
         part_name: part_name.clone(),
@@ -558,14 +558,11 @@ fn map_part_io_err(local_dst: &Path, err: std::io::Error) -> Error {
     ))
 }
 
-fn parse_stat_output(stdout: &[u8], remote_path: &str) -> Result<(u64, u32)> {
+fn parse_stat_output(stdout: &[u8], remote_path: &str) -> Result<u64> {
     let text = std::str::from_utf8(stdout)
         .map_err(|_| Error::internal("sandbox `stat` returned non-UTF-8 metadata"))?
         .trim();
-    let mut parts = text.splitn(3, ':');
-    let (Some(size_raw), Some(mode_raw), Some(kind_raw)) =
-        (parts.next(), parts.next(), parts.next())
-    else {
+    let Some((size_raw, kind_raw)) = text.split_once(':') else {
         return Err(Error::internal("malformed `stat` output from sandbox"));
     };
     if !matches!(kind_raw, "regular file" | "regular empty file") {
@@ -589,16 +586,10 @@ fn parse_stat_output(stdout: &[u8], remote_path: &str) -> Result<(u64, u32)> {
             ),
         ));
     }
-    let remote_mode = u32::from_str_radix(mode_raw, 8)
-        .map_err(|_| Error::internal("invalid octal mode in sandbox `stat` output"))?;
-    let local_mode = 0o600 | (remote_mode & 0o100);
-    Ok((size, local_mode))
+    Ok(size)
 }
 
-fn open_part_file(
-    local_dst: &Path,
-    local_mode: u32,
-) -> Result<(File, File, String, &std::ffi::OsStr)> {
+fn open_part_file(local_dst: &Path) -> Result<(File, File, String, &std::ffi::OsStr)> {
     let name = phrase::quote(local_dst.display());
     let dst_file_name = local_dst.file_name().unwrap_or_default();
     let dot = Path::new(".");
@@ -632,7 +623,7 @@ fn open_part_file(
     let part_file = rustix::fs::openat(&dir, &part_name, flags, Mode::RUSR | Mode::WUSR)
         .map(File::from)
         .map_err(|e| map_part_io_err(local_dst, e.into()))?;
-    drop(part_file.set_permissions(Permissions::from_mode(local_mode)));
+    drop(part_file.set_permissions(Permissions::from_mode(0o600)));
     Ok((dir, part_file, part_name, dst_file_name))
 }
 
@@ -854,25 +845,24 @@ mod tests {
 
         // parse_stat_output branches
         assert_eq!(
-            parse_stat_output(b"1024:755:regular file\n", "/workspace/a").unwrap(),
-            (1024, 0o700)
+            parse_stat_output(b"1024:regular file\n", "/workspace/a").unwrap(),
+            1024
         );
         assert_eq!(
-            parse_stat_output(b"0:644:regular empty file\n", "/workspace/e").unwrap(),
-            (0, 0o600)
+            parse_stat_output(b"0:regular empty file\n", "/workspace/e").unwrap(),
+            0
         );
         assert!(parse_stat_output(b"\xff", "/workspace/a").is_err());
         assert!(parse_stat_output(b"bad", "/workspace/a").is_err());
         assert!(parse_stat_output(b"10:777:symbolic link\n", "/workspace/a").is_err());
-        assert!(parse_stat_output(b"nope:644:regular file\n", "/workspace/a").is_err());
+        assert!(parse_stat_output(b"nope:regular file\n", "/workspace/a").is_err());
         assert!(
             parse_stat_output(
-                format!("{}:644:regular file\n", MAX_TRANSFER_BYTES + 1).as_bytes(),
+                format!("{}:regular file\n", MAX_TRANSFER_BYTES + 1).as_bytes(),
                 "/workspace/a"
             )
             .is_err()
         );
-        assert!(parse_stat_output(b"10:999:regular file\n", "/workspace/a").is_err());
     }
 
     #[test]
@@ -906,7 +896,7 @@ mod tests {
                     (0 | 10, "realpath") => (0, b"/workspace/big.bin\n".to_vec()),
                     (1, "stat") => (
                         0,
-                        format!("{}:755:regular file\n", payload_srv.len()).into_bytes(),
+                        format!("{}:regular file\n", payload_srv.len()).into_bytes(),
                     ),
                     (2, "dd") => (0, payload_srv[0..8].to_vec()),
                     (3, "dd") => (0, payload_srv[8..16].to_vec()),
@@ -915,7 +905,7 @@ mod tests {
                     (5, "realpath") | (8, "stat") => (1, Vec::new()),
                     (6, "realpath") => (0, b"/etc/passwd\n".to_vec()),
                     (7, "realpath") => (0, b"/home/sandbox/f.bin\n".to_vec()),
-                    (11, "stat") => (0, b"1:644:regular file\n".to_vec()),
+                    (11, "stat") => (0, b"1:regular file\n".to_vec()),
                     _ => (0, b"x".to_vec()),
                 };
                 let l1 = format!(
@@ -944,7 +934,7 @@ mod tests {
                 // 0: realpath 500; 1..=2: realpath 200, stat 500; 3..=5: realpath 200, stat 200, dd 500
                 let out: Option<&[u8]> = match idx {
                     1 | 3 => Some(b"/tmp/e500.bin\n"),
-                    4 => Some(b"4:644:regular file\n"),
+                    4 => Some(b"4:regular file\n"),
                     _ => None,
                 };
                 if let Some(bytes) = out {
@@ -976,7 +966,7 @@ mod tests {
                 let cmd = req["cmd"].as_str().unwrap_or_default();
                 let out: Vec<u8> = match cmd {
                     "realpath" => b"/tmp/short.bin\n".to_vec(),
-                    "stat" => b"10:644:regular file\n".to_vec(),
+                    "stat" => b"10:regular file\n".to_vec(),
                     _ => b"short".to_vec(),
                 };
                 let l1 = format!(
@@ -1062,7 +1052,7 @@ mod tests {
         assert_eq!(std::fs::read(&dst_ok).unwrap(), payload);
         assert_eq!(
             std::fs::metadata(&dst_ok).unwrap().permissions().mode() & 0o777,
-            0o700
+            0o600
         );
 
         // Negative cases: realpath fail, symlink escape, stat fail, and linkat EEXIST on dst_ok!
@@ -1136,7 +1126,7 @@ mod tests {
 
         // open_part_file missing parent, world-writable parent, and read-only parent errors
         assert_eq!(
-            open_part_file(&dir.join("nonexistent_sub/a.bin"), 0o600)
+            open_part_file(&dir.join("nonexistent_sub/a.bin"))
                 .unwrap_err()
                 .code(),
             Code::Usage
@@ -1145,18 +1135,14 @@ mod tests {
         std::fs::create_dir(&world_sub).unwrap();
         std::fs::set_permissions(&world_sub, Permissions::from_mode(0o777)).unwrap();
         assert_eq!(
-            open_part_file(&world_sub.join("a.bin"), 0o600)
-                .unwrap_err()
-                .code(),
+            open_part_file(&world_sub.join("a.bin")).unwrap_err().code(),
             Code::Usage
         );
         let ro_sub = dir.join("ro_sub");
         std::fs::create_dir(&ro_sub).unwrap();
         std::fs::set_permissions(&ro_sub, Permissions::from_mode(0o500)).unwrap();
         assert_eq!(
-            open_part_file(&ro_sub.join("a.bin"), 0o600)
-                .unwrap_err()
-                .code(),
+            open_part_file(&ro_sub.join("a.bin")).unwrap_err().code(),
             Code::Internal
         );
         std::fs::set_permissions(&ro_sub, Permissions::from_mode(0o700)).unwrap();

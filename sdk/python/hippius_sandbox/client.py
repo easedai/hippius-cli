@@ -6,6 +6,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
@@ -269,6 +270,29 @@ def _validate_positive_int(val: object, field_name: str) -> int:
     return val
 
 
+def _run_hipc_with_env_file(
+    options: SandboxClientOptions,
+    args: Sequence[str],
+    env: Mapping[str, str] | None,
+) -> Any:
+    """Runs `hipc sandbox create` or `exec` with the sandbox variables `env`.
+
+    They go in a mode-0600 `--env-file` in a new private directory, removed once `hipc` ended,
+    and never on argv.
+    """
+    if not env:
+        return _run_hipc(options, args)
+    entries = {str(key): str(value) for key, value in env.items()}
+    # `mkdtemp` makes the directory with mode 0700.
+    with tempfile.TemporaryDirectory(prefix="hippius-sandbox-") as private_dir:
+        path = os.path.join(private_dir, "env.json")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with open(fd, "w", encoding="utf-8") as file:
+            json.dump(entries, file)
+        # After `sandbox create` or `sandbox exec`, before any `--`.
+        return _run_hipc(options, [*args[:2], f"--env-file={path}", *args[2:]])
+
+
 def _run_hipc(
     options: SandboxClientOptions,
     args: Sequence[str],
@@ -500,10 +524,7 @@ class Sandbox:
             args.append("--no-wait")
         elif wait_timeout is not None:
             args.extend(["--wait-timeout", str(wait_timeout)])
-        if env:
-            for key, value in env.items():
-                args.append(f"--env={key}={value}")
-        doc = _run_hipc(opts, args)
+        doc = _run_hipc_with_env_file(opts, args, env)
         return cls(doc, opts)
 
     @classmethod
@@ -626,13 +647,10 @@ class Sandbox:
             args.append("--shell")
         if receipt_out is not None:
             args.append(f"--receipt-out={receipt_out}")
-        if env:
-            for key, value in env.items():
-                args.append(f"--env={key}={value}")
         args.append("--")
         args.extend(argv_parts)
         try:
-            doc = _run_hipc(self._options, args)
+            doc = _run_hipc_with_env_file(self._options, args, env)
             return ExecResult.from_dict(doc)
         except HipcError as err:
             if not check and isinstance(err.details, Mapping) and "stdout" in err.details:
@@ -660,12 +678,9 @@ class Sandbox:
             args.append(f"--cwd={cwd}")
         if use_shell:
             args.append("--shell")
-        if env:
-            for key, value in env.items():
-                args.append(f"--env={key}={value}")
         args.append("--")
         args.extend(argv_parts)
-        doc = _run_hipc(self._options, args)
+        doc = _run_hipc_with_env_file(self._options, args, env)
         return DetachedJob.from_dict(doc)
 
     def jobs(self) -> list[DetachedJob]:

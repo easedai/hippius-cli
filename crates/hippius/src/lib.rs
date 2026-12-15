@@ -25,6 +25,7 @@ mod config;
 mod digest;
 mod dns;
 mod encode;
+mod env_file;
 mod error;
 mod ids;
 mod json;
@@ -58,6 +59,7 @@ pub use crate::config::{
 };
 pub use crate::digest::{openssh_sha256_fingerprint, sha256_bytes, sha256_hex, sha256_reader_hex};
 pub use crate::dns::{DnsCredentials, DnsProvider};
+pub use crate::env_file::{is_env_name, load_env_file};
 pub use crate::error::{CHECK_FIRST_HINT, Code, Error, Failure, ISSUES_URL, Result, SideEffects};
 pub use crate::ids::new_idempotency_key;
 pub use crate::json::{Next, Page, cursor_page, envelope, envelope_beside, page, page_beside};
@@ -69,7 +71,7 @@ pub use crate::redact::{
     has_full_prefixed_token, has_prefixed_token, holds_secret, insert_unique, redact_all,
     redact_name, redact_value, redact_value_all, redactions, without_field, without_fields,
 };
-pub use crate::regular::{OpenRegularError, open_regular};
+pub use crate::regular::{OpenRegularError, open_regular, resolve_system_links};
 pub use crate::routes::RouteFlag;
 pub use crate::secret::SecretValue;
 pub use crate::selector::{AccountId, BillingId, DEFAULT, ProjectId, Selection};

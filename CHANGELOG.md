@@ -6,6 +6,21 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versio
 
 ## [Unreleased]
 
+### Added
+
+- `--env-file <path>` on `hipc sandbox create` and `hipc sandbox exec`, repeatable: environment variables from a JSON object of names to string values, so a value need not be on the command line. The file is held to the checks of App Engine's `--secrets-file` (a regular file of the current user with mode 0600, not a symlink, in a directory no one else can write), and a name given twice, in `--env`, in a file, or in both, is refused with `usage`, as a repeated `--env` is.
+- `--allow-host <host>` on `hipc sandbox forward`, repeatable: a name besides the loopback ones whose HTTP requests are relayed (see Changed).
+
+### Changed
+
+- `hipc sandbox forward` relays an HTTP request only when its `Host` is `localhost`, an address in `127.0.0.0/8`, or `[::1]`, with any port, or a name `--allow-host` gives; any other is answered `403`. A request without a `Host` and bytes that are not HTTP are relayed as before. The help says that every user of the machine can connect to the local port.
+- `hipc sandbox forward` gives each connection 60 seconds to send its request and 60 seconds to take its answer, counts a `Content-Length` or a chunk size that is not all digits as malformed (`400`), answers `431` instead of `400` to a request head over 64 KiB, and reads a request as HTTP whatever the case of its method or the encoding of its header values.
+- `hipc sandbox cp` uploads follow a symlink among the parent directories of `<SRC>` only when it is the system's own, such as `/tmp` and `/var` on macOS (root owns the link and its directory, and no one else can write that directory; for a `hipc` that runs as root, only a link directly in `/`). Any other is refused with `usage` and a hint that names the path it leads to. A relative `<SRC>`, or one under `$PWD`, starts at the working directory, whatever links led there.
+- `hipc sandbox cp` refuses the file `--owner-key-file` names as an upload source, under any name, as it does the default owner key file.
+- `hipc sandbox cp` gives every downloaded file mode 0600; one over 16 MiB kept its executable bit.
+- `hipc sandbox jobs` and `hipc sandbox exec --detach` use `/tmp/.hippius-jobs` in the sandbox only when it is a directory, not a symlink, with mode 0700 and owned by the user the commands run as, which is how every release makes it, and fail with `validation` otherwise. `hipc sandbox jobs list` lists only names that are job ids.
+- The Python and TypeScript sandbox SDKs pass `env` values to `hipc` in a mode-0600 `--env-file` that is removed when `hipc` ends, instead of as `--env` arguments, so `env` needs a `hipc` newer than 0.28.0. `hippius_cli_run` of `hipc mcp` does the same with the `--env` values of `sandbox create` and `sandbox exec`.
+
 ## [0.28.0] - 2026-12-15
 
 ### Added
