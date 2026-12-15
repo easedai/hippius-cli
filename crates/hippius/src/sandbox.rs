@@ -48,8 +48,8 @@ use sha2::{Digest as _, Sha512};
 use zeroize::Zeroizing;
 
 use crate::app_verify::amd::{
-    CertInputs, Product, ReportTcbs, TrustRoots, builtin_floor, check_tcb, ct_eq, parse_report,
-    verify_chain,
+    CertInputs, ChainTime, Product, ReportTcbs, TrustRoots, builtin_floor, check_tcb, ct_eq,
+    parse_report, verify_chain,
 };
 use crate::app_verify::der::{encode_tlv, parse_x509};
 use crate::app_verify::owner::{OwnerKey, decode_hex32_lower};
@@ -613,8 +613,9 @@ fn verify_sandbox_attestation_inner(
         .attestation
         .as_ref()
         .ok_or_else(|| attestation_err("sandbox document carries no `attestation` block"))?;
+    let time = ChainTime::live_now().map_err(Error::internal)?;
     let (ratls_spki_sha256, product) =
-        verify_attestation_block(view, att, owner_pk_hex, roots, policy)?;
+        verify_attestation_block(view, att, owner_pk_hex, (roots, time), policy)?;
     Ok(VerifiedSandboxEndpoint {
         wt0_ip,
         #[cfg(any(test, feature = "test-support"))]
@@ -666,7 +667,7 @@ pub(crate) fn verify_attestation_block(
     view: &SandboxView,
     att: &SandboxAttestationView,
     owner_pk_hex: &str,
-    roots: &TrustRoots,
+    (roots, time): (&TrustRoots, ChainTime),
     policy: &SandboxAttestationPolicy,
 ) -> Result<([u8; 32], Product)> {
     if att.verified != Some(true) {
@@ -726,7 +727,7 @@ pub(crate) fn verify_attestation_block(
     let expected_rd =
         compute_sandbox_report_data(&vm_id, &agent_pk, &expected_spki, &kem_pk, &report_nonce)
             .map_err(attestation_err)?;
-    let product = verify_snp_report_and_chain(att, &expected_rd, roots, policy)?;
+    let product = verify_snp_report_and_chain(att, &expected_rd, roots, policy, time)?;
     Ok((expected_spki, product))
 }
 
@@ -747,6 +748,7 @@ fn verify_snp_report_and_chain(
     expected_rd: &[u8; 64],
     roots: &TrustRoots,
     policy: &SandboxAttestationPolicy,
+    time: ChainTime,
 ) -> Result<Product> {
     let snp_b64 = att
         .snp_report_b64
@@ -814,7 +816,7 @@ fn verify_snp_report_and_chain(
         ark_der: None,
         fetched_vceks: Vec::new(),
     };
-    let chain = verify_chain(&parsed, &certs, roots)
+    let chain = verify_chain(&parsed, &certs, roots, time)
         .map_err(|why| attestation_err(format!("AMD ARK->ASK->VCEK verification failed: {why}")))?;
     let tcbs = ReportTcbs {
         reported: parsed.reported_tcb,

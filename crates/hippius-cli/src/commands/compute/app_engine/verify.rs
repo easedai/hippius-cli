@@ -3,9 +3,9 @@
 use std::time::Instant;
 
 use hippius::app_verify::{
-    CertExtension, Channel, EVIDENCE_PATH, Evidence, ExpectedCompose, FetchError, IO_TIMED_OUT,
-    Level, NonceSource, RaTlsChannel, SpkiSource, TrustRoots, Verdict, VerifyInput, WorkloadQuote,
-    WorkloadQuoteVerifyInput, builtin_kernel_table, draw_nonce, fetch_http_evidence,
+    CertExtension, ChainTime, Channel, EVIDENCE_PATH, Evidence, ExpectedCompose, FetchError,
+    IO_TIMED_OUT, Level, NonceSource, RaTlsChannel, SpkiSource, TrustRoots, Verdict, VerifyInput,
+    WorkloadQuote, WorkloadQuoteVerifyInput, builtin_kernel_table, draw_nonce, fetch_http_evidence,
     fetch_ratls_evidence, grammar, parse_http_url, parse_tls_url, quote, verify,
     verify_workload_quote, verity_root_from_cmdline,
 };
@@ -14,10 +14,10 @@ use hippius::{Error, Failure, Result, phrase, view_of};
 use serde_json::Value;
 
 use super::dry_run::{EvidenceAt, OwnerCalls, RelayPlan, outside, relay_dry_run};
-use super::relay::{RelayConfig, RelayWarm, app_request};
+use super::relay::{RelayConfig, RelayWarm, app_request, public_ip};
 use super::trust::{PreparedTrust, TrustHint};
 use super::trust_io::ReportCerts;
-use super::verdict::render_verdict;
+use super::verdict::{render_verdict, require_min_guest_release, warn_if_floor_is_behind};
 use super::{APPS_LIST_COMMAND, read_compose, unavailable_hint};
 use crate::cli::{AppLiveVerify, AppVerify, AppVerifyQuote};
 use crate::commands::{Input, Printed, object};
@@ -184,6 +184,7 @@ fn verify_live(
     let roots = TrustRoots::amd_builtin();
     let (kernel_table, kernel_sha) = builtin_kernel_table().map_err(Error::internal)?;
     let nonce = draw_nonce().map_err(Error::internal)?;
+    let chain_time = ChainTime::live_now().map_err(Error::internal)?;
     Ok(match endpoint {
         TargetEndpoint::Tls { host, port } => {
             let (fetch, _) = fetch_ratls_evidence(
@@ -197,7 +198,7 @@ fn verify_live(
             )
             .map_err(|e| transport_err("fetch RA-TLS evidence", &e))?;
             let parsed = Evidence::parse(&fetch.evidence).ok();
-            let loaded = load_prepared(prepared, timeout, parsed.as_ref(), &roots)?;
+            let loaded = load_prepared(prepared, timeout, parsed.as_ref(), (&roots, chain_time))?;
             let cert_extension = match &fetch.cert_extension {
                 Some(ext) => CertExtension::Value(ext),
                 None => CertExtension::Absent,
@@ -218,6 +219,7 @@ fn verify_live(
                 ovmf_images: &loaded.ovmf_images,
                 fetched_vceks: &loaded.fetched_vceks,
                 roots: &roots,
+                chain_time,
                 kernel_table: &kernel_table,
                 kernel_table_sha256: &kernel_sha,
                 allow_unknown_kernel,
@@ -227,7 +229,7 @@ fn verify_live(
             let raw = fetch_http_evidence(&host, port, &nonce, quote::MAX_EVIDENCE_BYTES, deadline)
                 .map_err(|e| transport_err("fetch HTTP evidence", &e))?;
             let parsed = Evidence::parse(&raw).ok();
-            let loaded = load_prepared(prepared, timeout, parsed.as_ref(), &roots)?;
+            let loaded = load_prepared(prepared, timeout, parsed.as_ref(), (&roots, chain_time))?;
             verify(&VerifyInput {
                 evidence_json: &raw,
                 nonce,
@@ -238,6 +240,7 @@ fn verify_live(
                 ovmf_images: &loaded.ovmf_images,
                 fetched_vceks: &loaded.fetched_vceks,
                 roots: &roots,
+                chain_time,
                 kernel_table: &kernel_table,
                 kernel_table_sha256: &kernel_sha,
                 allow_unknown_kernel,
@@ -255,6 +258,7 @@ fn verify_offline(
 ) -> Result<Verdict> {
     let roots = TrustRoots::amd_builtin();
     let (kernel_table, kernel_sha) = builtin_kernel_table().map_err(Error::internal)?;
+    let chain_time = ChainTime::Recorded;
     let parsed = Evidence::parse(raw).ok();
     let channel = match parsed.as_ref().and_then(|(_, eb)| eb.spki_sha256) {
         Some(spki) => Channel::RaTls(RaTlsChannel {
@@ -266,7 +270,7 @@ fn verify_offline(
         }),
         None => Channel::Http,
     };
-    let loaded = load_prepared(prepared, timeout, parsed.as_ref(), &roots)?;
+    let loaded = load_prepared(prepared, timeout, parsed.as_ref(), (&roots, chain_time))?;
     Ok(verify(&VerifyInput {
         evidence_json: raw,
         nonce,
@@ -277,6 +281,7 @@ fn verify_offline(
         ovmf_images: &loaded.ovmf_images,
         fetched_vceks: &loaded.fetched_vceks,
         roots: &roots,
+        chain_time,
         kernel_table: &kernel_table,
         kernel_table_sha256: &kernel_sha,
         allow_unknown_kernel,
@@ -287,7 +292,7 @@ fn load_prepared(
     prepared: PreparedTrust<'_>,
     timeout: std::time::Duration,
     parsed: Option<&(Evidence, hippius::app_verify::EvidenceBytes)>,
-    roots: &TrustRoots,
+    (roots, chain_time): (&TrustRoots, ChainTime),
 ) -> Result<super::trust::LoadedTrust> {
     let hint = TrustHint {
         manifest_sha: parsed.map(|(ev, _)| ev.manifest_sha256.as_str()),
@@ -299,7 +304,7 @@ fn load_prepared(
             ark: &eb.ark_der,
         }),
     };
-    prepared.load(timeout, &hint, roots)
+    prepared.load(timeout, &hint, (roots, chain_time))
 }
 
 pub(super) fn verify_quote_cmd(ctx: &Context<'_>, args: &AppVerifyQuote) -> Result<Printed> {
@@ -345,7 +350,7 @@ pub(super) fn verify_quote_cmd(ctx: &Context<'_>, args: &AppVerifyQuote) -> Resu
             ark: &wqb.ark_der,
         }),
     };
-    let loaded = prepared.load(ctx.request_timeout(), &hint, &roots)?;
+    let loaded = prepared.load(ctx.request_timeout(), &hint, (&roots, ChainTime::Recorded))?;
     let verdict = verify_workload_quote(&WorkloadQuoteVerifyInput {
         quote_json: &raw_quote,
         expected_service: args.service.as_deref(),
@@ -396,7 +401,7 @@ pub(super) fn apps_verify_with(
         .and_then(|r| r.document())
         .map_err(unavailable_hint)?;
     let app: compute::App = view_of(&app_doc);
-    let Some(ip) = app.public_ip.as_deref().filter(|s| !s.is_empty()) else {
+    let Some(ip) = public_ip(&app)? else {
         return Err(Error::new(
             Failure::Conflict,
             format!("the app `{vm_id}` has no `public_ip` yet"),
@@ -418,10 +423,10 @@ pub(super) fn apps_verify_with(
         // The API's compose is used only when it has the digest given, so the services can
         // be compared and the run can reach `running`; any other compose leaves the digest.
         (None, Some(sha), Some(stored)) if hippius::sha256_bytes(stored.as_bytes()) == sha => {
-            ExpectedCompose::Bytes(stored.as_bytes())
+            ExpectedCompose::ApiBytes(stored.as_bytes())
         }
         (None, Some(sha), _) => ExpectedCompose::Sha256(sha),
-        (None, None, Some(stored)) => ExpectedCompose::Bytes(stored.as_bytes()),
+        (None, None, Some(stored)) => ExpectedCompose::ApiBytes(stored.as_bytes()),
         (None, None, None) => {
             return Err(Error::internal(
                 "the app document carries no `compose` field for `--trust-api-compose`",
@@ -430,12 +435,12 @@ pub(super) fn apps_verify_with(
     };
     let endpoint = if tls_port.is_some() || is_owner {
         TargetEndpoint::Tls {
-            host: ip.to_owned(),
+            host: ip.to_string(),
             port: tls_port.unwrap_or(cfg.evidence_port),
         }
     } else {
         TargetEndpoint::Http {
-            host: ip.to_owned(),
+            host: ip.to_string(),
             port: http_port_override.unwrap_or(hippius::app_verify::DEFAULT_HTTP_PORT),
         }
     };
@@ -454,12 +459,8 @@ pub(super) fn apps_verify_with(
         .with_details(doc));
     }
     if verdict.level != Level::None {
-        super::verdict::require_min_guest_release(
-            &verdict,
-            vm_id,
-            &min_guest_release,
-            "attestation rejected",
-        )?;
+        require_min_guest_release(&verdict, vm_id, &min_guest_release, "attestation rejected")?;
+        warn_if_floor_is_behind(ctx, &verdict, &min_guest_release);
     }
     render_verdict(ctx, &verdict)
 }
@@ -481,7 +482,6 @@ fn apps_verify_dry_run(
     let plan = RelayPlan {
         vm_id: args.target.vm_id.as_str(),
         index_first: false,
-        reads_floor: args.min_guest_release.is_none(),
         warms_latest: false,
         evidence_at: if tls {
             EvidenceAt::Tls
@@ -501,6 +501,7 @@ fn fetch_and_verify_relayed(
     (vm_id, endpoint, expected): (&str, TargetEndpoint, ExpectedCompose<'_>),
 ) -> Result<Verdict> {
     let nonce = draw_nonce().map_err(Error::internal)?;
+    let chain_time = ChainTime::live_now().map_err(Error::internal)?;
     let deadline = Instant::now() + ctx.request_timeout();
     let (kernel_table, kernel_sha) = builtin_kernel_table().map_err(Error::internal)?;
     Ok(match endpoint {
@@ -536,6 +537,7 @@ fn fetch_and_verify_relayed(
                 ovmf_images: &warmed.ovmf_images,
                 fetched_vceks: &warmed.fetched_vceks,
                 roots: &cfg.roots,
+                chain_time,
                 kernel_table: &kernel_table,
                 kernel_table_sha256: &kernel_sha,
                 allow_unknown_kernel: false,
@@ -555,6 +557,7 @@ fn fetch_and_verify_relayed(
                 ovmf_images: &warmed.ovmf_images,
                 fetched_vceks: &warmed.fetched_vceks,
                 roots: &cfg.roots,
+                chain_time,
                 kernel_table: &kernel_table,
                 kernel_table_sha256: &kernel_sha,
                 allow_unknown_kernel: false,
@@ -934,8 +937,8 @@ mod tests {
                 Code::Usage
             );
             assert!(apps_verify_with(ctx, &args_bare, &cfg_http, None).is_ok());
-            // Issue 144: an owner compose decides RA-TLS, and with `--min-guest-release` the
-            // manifest the evidence names is read after it.
+            // Issue 144: an owner compose decides RA-TLS. The indexed manifests are read before
+            // the evidence, with `--min-guest-release` too.
             let owner_pinned = live_args(
                 "vm-1a2b",
                 Some(fx.compose_path.clone()),
@@ -944,17 +947,17 @@ mod tests {
                 Some(1),
             );
             let doc = apps_verify_with(ctx, &owner_pinned, &cfg_http, None).unwrap();
-            let evidence_then_manifest = |d: &Value| {
+            let manifests_then_evidence = |d: &Value| {
                 d["requests"][3]["url"]
                     .as_str()
                     .unwrap()
-                    .starts_with("tls://")
+                    .contains("<each indexed manifest's SHA-256>")
                     && d["requests"][4]["url"]
                         .as_str()
                         .unwrap()
-                        .contains("<the evidence's manifest SHA-256>")
+                        .starts_with("tls://")
             };
-            assert!(matches!(&doc, Printed::Document(d) if evidence_then_manifest(d)));
+            assert!(matches!(&doc, Printed::Document(d) if manifests_then_evidence(d)));
         });
         assert_relayed_http_and_tls_cases(
             (&cli.global, &fx, &api, &cfg_http, &mode_slot),
@@ -967,6 +970,11 @@ mod tests {
             &mode_slot,
             ev_quiet.port(),
         );
+    }
+
+    /// Whether `printed` is a JSON verdict on a compose from `source`.
+    fn compose_is_from(printed: &Printed, source: &str) -> bool {
+        matches!(printed, Printed::Document(doc) if doc["facts"]["compose"]["source"] == source)
     }
 
     /// Issue 143: with a VM that does not publish its compose, the right digest uses the
@@ -990,7 +998,8 @@ mod tests {
         };
         with_ctx(global, Mode::Json, Asks::Never, |ctx| {
             mode_slot.store(0, Ordering::Relaxed);
-            assert!(apps_verify_with(ctx, &args, cfg_http, Some(quiet_port)).is_ok());
+            let doc = apps_verify_with(ctx, &args, cfg_http, Some(quiet_port)).unwrap();
+            assert!(compose_is_from(&doc, "api"));
             mode_slot.store(1, Ordering::Relaxed);
             let launched = apps_verify_with(ctx, &args, cfg_http, Some(quiet_port)).unwrap_err();
             mode_slot.store(0, Ordering::Relaxed);
@@ -1028,7 +1037,19 @@ mod tests {
         };
         with_ctx(global, Mode::Json, Asks::Never, |ctx| {
             assert!(apps_verify_with(ctx, args_bare, cfg_http, Some(9)).is_err());
-            assert!(apps_verify_with(ctx, args_bare, cfg_http, Some(http_port)).is_ok());
+            let trusted = apps_verify_with(ctx, args_bare, cfg_http, Some(http_port)).unwrap();
+            assert!(compose_is_from(&trusted, "api"));
+            let key_id = cfg_http.release_keys[0].id();
+            assert!(matches!(
+                &trusted,
+                Printed::Document(doc) if doc["facts"]["index_head"] == json!({
+                    "seq": 1,
+                    "issued_at": doc["facts"]["index_head"]["issued_at"],
+                    "key_id": key_id,
+                    "max_age_s": 604_800,
+                    "first_use": false,
+                })
+            ));
             assert!(apps_verify_with(ctx, args_sha, cfg_http, Some(http_port)).is_err());
             mode_slot.store(1, Ordering::Relaxed);
             assert_eq!(
@@ -1046,7 +1067,23 @@ mod tests {
             let args_owner = live_args("vm-1a2b", Some(fx.compose_path.clone()), None, false, None);
             let cfg_dead = fx.relay_cfg(&api.url(), 9);
             assert!(apps_verify_with(ctx, &args_owner, &cfg_dead, None).is_err());
-            assert!(apps_verify_with(ctx, &args_owner, cfg_http, None).is_ok());
+            let own = apps_verify_with(ctx, &args_owner, cfg_http, None).unwrap();
+            assert!(compose_is_from(&own, "local"));
+            assert_eq!(ctx.take_warnings(), Vec::<String>::new());
+            let accepts_older = live_args(
+                "vm-1a2b",
+                Some(fx.compose_path.clone()),
+                None,
+                false,
+                Some(0),
+            );
+            apps_verify_with(ctx, &accepts_older, cfg_http, None).unwrap();
+            let warnings = ctx.take_warnings();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].starts_with("`--min-guest-release 0` is below `1`"),
+                "{warnings:?}"
+            );
             let cfg_bare = fx.relay_cfg(&api.url(), tls2_port);
             assert_eq!(
                 apps_verify_with(ctx, &args_owner, &cfg_bare, None)

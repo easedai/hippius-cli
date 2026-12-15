@@ -8,7 +8,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use super::{AgentExecResult, SandboxAttestationPolicy, SandboxOwnerKey, verify_attestation_block};
-use crate::app_verify::amd::{TrustRoots, ct_eq};
+use crate::app_verify::amd::{ChainTime, TrustRoots, ct_eq};
 use crate::app_verify::owner::decode_hex32_lower;
 use crate::digest::sha256_hex;
 use crate::encode::hex;
@@ -304,8 +304,13 @@ pub fn verify_sandbox_exec_receipt_with_roots(
         converted_vm_id: None,
         converted_at: None,
     };
-    let (_spki, product) =
-        verify_attestation_block(&view, &att, &receipt.owner_public_key_hex, roots, policy)?;
+    let (_spki, product) = verify_attestation_block(
+        &view,
+        &att,
+        &receipt.owner_public_key_hex,
+        (roots, ChainTime::Recorded),
+        policy,
+    )?;
 
     let signature = Signature::from_bytes(&sig_bytes);
     let transcript = canonical_receipt_transcript(&receipt);
@@ -505,9 +510,9 @@ mod tests {
 
     use super::*;
     use crate::app_verify::amd::Product;
-    use crate::app_verify::amd::tests::SyntheticAmd;
+    use crate::app_verify::amd::tests::{PAST, SyntheticAmd, VALID};
     use crate::app_verify::ratls::inspect_leaf;
-    use crate::sandbox::compute_sandbox_report_data;
+    use crate::sandbox::{compute_sandbox_report_data, verify_sandbox_tunnel_attestation};
     use crate::view::view_of;
 
     #[test]
@@ -522,7 +527,8 @@ mod tests {
         let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
         let agent_leaf = inspect_leaf(agent_cert.as_ref(), &algs).unwrap();
 
-        let amd = SyntheticAmd::new(Product::Genoa);
+        // The VCEK has expired since: a receipt is a record of a run, and stays valid.
+        let amd = SyntheticAmd::valid_in(Product::Genoa, [VALID, VALID, PAST]);
         let vm_id = "vm-sbx-rcpt-1";
         let kem_pk = [0x44_u8; 32];
         let server_nonce = [0x55_u8; 32];
@@ -561,6 +567,9 @@ mod tests {
             }
         });
         let view: SandboxView = view_of(&doc);
+        let live = verify_sandbox_tunnel_attestation(&view, &owner.public_key_hex(), &amd.roots);
+        let expired = live.unwrap_err();
+        assert!(expired.message().contains("the VCEK"), "{expired}");
         let exec_res = AgentExecResult {
             exit_code: Some(0),
             signal: None,

@@ -143,12 +143,11 @@ impl OwnerKey {
             && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
         {
             let mut seed = Zeroizing::new([0_u8; 32]);
-            let Some(decoded) = decode_hex32_lower(trimmed) else {
+            let Some(mut decoded) = decode_hex32_lower(trimmed) else {
                 return Err("64-character hex seed must use lowercase hex digits".to_owned());
             };
             seed.copy_from_slice(&decoded);
-            let mut wipe = decoded;
-            zeroize::Zeroize::zeroize(&mut wipe);
+            zeroize::Zeroize::zeroize(&mut decoded);
             (seed, None)
         } else if let Some(body) = trimmed
             .strip_prefix(PKCS8_BEGIN)
@@ -673,9 +672,27 @@ pub fn build_secrets_payload(
         }
     }
 
-    let mut out = Zeroizing::new(Vec::with_capacity(256));
-    out.extend_from_slice(b"{\"v\":1,\"secrets\":{");
-    for (idx, (name, bytes)) in decoded_map.iter().enumerate() {
+    let out = secrets_payload_json(&decoded_map);
+    if out.len() > MAX_SECRETS_BODY_BYTES {
+        return Err(format!(
+            "encoded payload exceeds {MAX_SECRETS_BODY_BYTES} bytes"
+        ));
+    }
+    Ok(out)
+}
+
+/// The body of `POST /secrets`: each secret's bytes in base64, under its name.
+fn secrets_payload_json(secrets: &BTreeMap<String, Zeroizing<Vec<u8>>>) -> Zeroizing<Vec<u8>> {
+    const OPEN: &[u8] = b"{\"v\":1,\"secrets\":{";
+    const CLOSE: &[u8] = b"}}";
+    // Reserved whole: a buffer that grew would free a copy of the secrets that nothing clears.
+    let entry_len = |(name, bytes): (&String, &Zeroizing<Vec<u8>>)| {
+        name.len() + bytes.len().div_ceil(3) * 4 + "\"\":\"\",".len()
+    };
+    let entries: usize = secrets.iter().map(entry_len).sum();
+    let mut out = Zeroizing::new(Vec::with_capacity(OPEN.len() + entries + CLOSE.len()));
+    out.extend_from_slice(OPEN);
+    for (idx, (name, bytes)) in secrets.iter().enumerate() {
         if idx > 0 {
             out.push(b',');
         }
@@ -686,13 +703,8 @@ pub fn build_secrets_payload(
         out.extend_from_slice(enc.as_bytes());
         out.push(b'"');
     }
-    out.extend_from_slice(b"}}");
-    if out.len() > MAX_SECRETS_BODY_BYTES {
-        return Err(format!(
-            "encoded payload exceeds {MAX_SECRETS_BODY_BYTES} bytes"
-        ));
-    }
-    Ok(out)
+    out.extend_from_slice(CLOSE);
+    out
 }
 
 #[cfg(test)]
@@ -991,6 +1003,20 @@ mod tests {
         std::fs::set_permissions(&sf, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(load_secrets_payload(&sf, "--file", &sec_decl, false).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_secrets_payload_is_written_into_one_buffer() {
+        let names = ["FIRST", "SECOND", "THIRD"].map(str::to_owned);
+        let secrets: serde_json::Map<String, serde_json::Value> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), "v".repeat(1_000 * i + 1).into()))
+            .collect();
+        let raw = serde_json::to_vec(&secrets).unwrap();
+        let payload = build_secrets_payload(&raw, &BTreeSet::from(names), false).unwrap();
+        // A buffer that grew would have doubled. The spare byte is the last entry's comma.
+        assert_eq!(payload.capacity(), payload.len() + 1);
     }
 
     #[test]

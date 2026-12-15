@@ -13,9 +13,9 @@ use sha2::{Digest as _, Sha256, Sha384};
 use crate::encode::hex;
 
 use super::amd::{
-    BUILTIN_FLOOR_RECONCILED, BUILTIN_FLOOR_V, CertInputs, ChainVerified, ParsedReport, Product,
-    ReportTcbs, Signer, TcbJson, TrustRoots, builtin_floor, check_tcb, component_max, ct_eq,
-    parse_report, same_tcb, verify_chain,
+    BUILTIN_FLOOR_RECONCILED, BUILTIN_FLOOR_V, CertInputs, ChainTime, ChainVerified, ParsedReport,
+    Product, ReportTcbs, Signer, TcbJson, TrustRoots, builtin_floor, check_tcb, component_max,
+    ct_eq, parse_report, same_tcb, verify_chain,
 };
 use super::cbor::{Cbor, CborError, decode_canonical, encode_canonical};
 use super::cmdline::{
@@ -25,8 +25,9 @@ use super::cmdline::{
 use super::digest::{DigestInputs, LD_LEN, launch_digest};
 use super::grammar::{self, Compose, GuestSocketCap, MAX_SERVICES, is_object_name};
 use super::manifest::{
-    FoundBy, KERNEL_FLOOR_RECONCILED, KERNEL_FLOOR_V, KernelTable, KernelVerdict, Ovmf, Runner,
-    TrustMode, TrustedManifest, TrustedManifests, assess_kernel, hex32, is_unset_hint,
+    FoundBy, IndexHeadFacts, KERNEL_FLOOR_RECONCILED, KERNEL_FLOOR_V, KernelTable, KernelVerdict,
+    Ovmf, Runner, TrustMode, TrustedManifest, TrustedManifests, assess_kernel, hex32,
+    is_unset_hint,
 };
 use super::ratls::{CERT_NONCE, CERT_OBSERVATION_STATE, decode_cmw_extension};
 use super::report_data::{
@@ -762,6 +763,8 @@ pub enum Channel<'a> {
 pub enum ExpectedCompose<'a> {
     /// Exact compose YAML bytes.
     Bytes(&'a [u8]),
+    /// Exact compose YAML bytes that the control-plane API returned.
+    ApiBytes(&'a [u8]),
     /// Expected 32-byte SHA-256 digest only.
     Sha256([u8; 32]),
     /// Accept and parse whatever compose the VM published in `compose_b64`.
@@ -885,7 +888,8 @@ pub struct ComposeServiceFacts {
 /// Display view of the validated compose in [`Facts`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ComposeFacts {
-    /// `"local"` or `"evidence"`.
+    /// Who supplied the compose: `"local"` (the caller), `"api"` (the control-plane API), or
+    /// `"evidence"` (the VM).
     pub source: &'static str,
     /// Validated services.
     pub services: Vec<ComposeServiceFacts>,
@@ -935,6 +939,9 @@ pub struct Facts {
     /// Manifest trust mode (`pinned` or `index`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_trust: Option<TrustMode>,
+    /// The release index head the manifests were accepted under (`index` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_head: Option<IndexHeadFacts>,
     /// Chosen manifest SHA-256.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_sha256: Option<String>,
@@ -1053,6 +1060,8 @@ pub struct VerifyInput<'a> {
     pub fetched_vceks: &'a [Vec<u8>],
     /// Pinned AMD ARK/ASK trust roots.
     pub roots: &'a TrustRoots,
+    /// The time the AMD certificates' validity periods are checked at.
+    pub chain_time: ChainTime,
     /// Distro kernel table.
     pub kernel_table: &'a KernelTable,
     /// Lowercase hex SHA-256 of the kernel table JSON.
@@ -1203,7 +1212,7 @@ struct Run {
 }
 
 impl Run {
-    fn new(kernel_table_sha256: &str, mode: TrustMode) -> Self {
+    fn new(kernel_table_sha256: &str, manifests: &TrustedManifests) -> Self {
         Self {
             facts: Facts {
                 verifier: Some(VerifierFacts {
@@ -1215,7 +1224,8 @@ impl Run {
                     kernel_table_sha256: kernel_table_sha256.to_owned(),
                     cmdline_template_v: TEMPLATE_V,
                 }),
-                manifest_trust: Some(mode),
+                manifest_trust: Some(manifests.mode()),
+                index_head: manifests.index_head().cloned(),
                 channel_bound: Some(false),
                 ..Facts::default()
             },
@@ -1258,7 +1268,7 @@ impl Run {
 
 /// Verifies an App Engine evidence v1 document over plain HTTP or RA-TLS. Never panics.
 pub fn verify(input: &VerifyInput<'_>) -> Verdict {
-    let mut run = Run::new(input.kernel_table_sha256, input.manifests.mode());
+    let mut run = Run::new(input.kernel_table_sha256, input.manifests);
     run.facts.nonce_hex = Some(hex(&input.nonce));
     run.facts.nonce_source = Some(input.nonce_source);
     if let Channel::RaTls(c) = input.channel {
@@ -1272,7 +1282,7 @@ pub fn verify(input: &VerifyInput<'_>) -> Verdict {
 /// Verifies a workload guest-socket quote v1 document (`HIPPIUS_APP_WORKLOAD_QUOTE_V1`). Never
 /// panics.
 pub fn verify_workload_quote(input: &WorkloadQuoteVerifyInput<'_>) -> Verdict {
-    let mut run = Run::new(input.kernel_table_sha256, input.manifests.mode());
+    let mut run = Run::new(input.kernel_table_sha256, input.manifests);
     let outcome = run.quote_steps(input);
     run.finish(outcome)
 }
@@ -1376,6 +1386,7 @@ impl Run {
             ovmf_images: input.ovmf_images,
             fetched_vceks: input.fetched_vceks,
             roots: input.roots,
+            chain_time: ChainTime::Recorded,
             kernel_table: input.kernel_table,
             kernel_table_sha256: input.kernel_table_sha256,
             allow_unknown_kernel: input.allow_unknown_kernel,
@@ -1473,7 +1484,8 @@ impl Run {
             ark_der: eb.ark_der.clone(),
             fetched_vceks: input.fetched_vceks.to_vec(),
         };
-        let chain = verify_chain(&parsed, &certs, input.roots).map_err(|e| (Step::Chain, e))?;
+        let chain = verify_chain(&parsed, &certs, input.roots, input.chain_time)
+            .map_err(|e| (Step::Chain, e))?;
         self.facts.report_version = Some(parsed.version);
         self.facts.product = Some(chain.product);
         self.facts.signer = Some(chain.signer);
@@ -1793,20 +1805,22 @@ impl Run {
                 "the evidence's compose_b64 does not hash to the measured token",
             );
         }
-        let (bytes, source) = match input.expected_compose {
-            ExpectedCompose::Bytes(b) => {
-                if !hashes_to_token(b) {
-                    return fail(
-                        Step::Compose,
-                        format!(
-                            "the measured compose is {} but yours is {}",
-                            hex(token),
-                            hex(&Sha256::digest(b))
-                        ),
-                    );
-                }
-                (Some(b.to_vec()), "local")
+        let measured = |b: &[u8], whose: &str| {
+            if hashes_to_token(b) {
+                return Ok(Some(b.to_vec()));
             }
+            fail(
+                Step::Compose,
+                format!(
+                    "the measured compose is {} but {whose} is {}",
+                    hex(token),
+                    hex(&Sha256::digest(b))
+                ),
+            )
+        };
+        let (bytes, source) = match input.expected_compose {
+            ExpectedCompose::Bytes(b) => (measured(b, "yours")?, "local"),
+            ExpectedCompose::ApiBytes(b) => (measured(b, "the API's")?, "api"),
             ExpectedCompose::Sha256(want) => {
                 if !ct_eq(&want, token) {
                     return fail(
@@ -2027,7 +2041,7 @@ fn cert_evidence(
         ark_der: cert_eb.ark_der,
         fetched_vceks: vceks,
     };
-    let chain = verify_chain(&parsed, &certs, input.roots).map_err(bad)?;
+    let chain = verify_chain(&parsed, &certs, input.roots, input.chain_time).map_err(bad)?;
     if !ct_eq(&parsed.chip_id, &fresh.chip_id)
         || !ct_eq(&parsed.measurement, &fresh.measurement)
         || parsed.policy != fresh.policy
@@ -2418,6 +2432,7 @@ mod tests {
             ovmf_images: std::slice::from_ref(&fx.ovmf),
             fetched_vceks: &[],
             roots: &fx.amd.roots,
+            chain_time: ChainTime::Recorded,
             kernel_table: &fx.kt,
             kernel_table_sha256: &fx.kt_sha,
             allow_unknown_kernel: false,
@@ -2740,6 +2755,7 @@ mod tests {
                 ovmf_images: std::slice::from_ref(&fx.ovmf),
                 fetched_vceks: &[],
                 roots: &fx.amd.roots,
+                chain_time: ChainTime::Recorded,
                 kernel_table: &fx.kt,
                 kernel_table_sha256: &fx.kt_sha,
                 allow_unknown_kernel: false,
@@ -2973,6 +2989,7 @@ mod tests {
                 ovmf_images: ovmfs,
                 fetched_vceks: &[],
                 roots,
+                chain_time: ChainTime::Recorded,
                 kernel_table: kt,
                 kernel_table_sha256: &fx.kt_sha,
                 allow_unknown_kernel: unk_k,
@@ -3451,6 +3468,7 @@ mod tests {
                 ovmf_images: std::slice::from_ref(&fx.ovmf),
                 fetched_vceks: &[],
                 roots: &fx.amd.roots,
+                chain_time: ChainTime::Recorded,
                 kernel_table: &fx.kt,
                 kernel_table_sha256: &fx.kt_sha,
                 allow_unknown_kernel: false,

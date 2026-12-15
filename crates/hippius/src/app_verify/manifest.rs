@@ -297,6 +297,7 @@ pub fn is_unset_hint(hint: &str) -> bool {
 #[derive(Clone, Debug)]
 pub struct TrustedManifests {
     mode: TrustMode,
+    index_head: Option<IndexHeadFacts>,
     by_sha: BTreeMap<String, TrustedManifest>,
     withdrawn: BTreeMap<String, Option<String>>,
     withdrawn_head_seq: u64,
@@ -370,6 +371,7 @@ impl TrustedManifests {
         }
         Ok(Self {
             mode,
+            index_head: None,
             by_sha,
             withdrawn: BTreeMap::new(),
             withdrawn_head_seq: 0,
@@ -380,6 +382,18 @@ impl TrustedManifests {
     /// Returns how this manifest set was established (`Pinned` or `Index`).
     pub const fn mode(&self) -> TrustMode {
         self.mode
+    }
+
+    /// Records the release index head the manifests were accepted under.
+    #[must_use]
+    pub fn with_index_head(mut self, head: IndexHeadFacts) -> Self {
+        self.index_head = Some(head);
+        self
+    }
+
+    /// The release index head the manifests were accepted under, when an index named them.
+    pub const fn index_head(&self) -> Option<&IndexHeadFacts> {
+        self.index_head.as_ref()
     }
 
     /// Records the number of indexed manifests omitted by a bounded lazy search.
@@ -479,6 +493,9 @@ pub const SIGNATURE_DOMAIN: &[u8] = b"HIPPIUS_APP_IMAGE_MANIFEST_SIG_V1\0";
 pub const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
 /// Default maximum age of `index-head.json` (7 days).
 pub const DEFAULT_MAX_AGE_S: u64 = 7 * 24 * 3600;
+/// Longest maximum age of `index-head.json` a caller may set (90 days). Arbitrary: a few
+/// release cycles, for a mirror that is refreshed rarely.
+pub const LONGEST_MAX_AGE_S: u64 = 90 * 24 * 3600;
 
 const NOT_TORSION_FREE: &str = "release key is not torsion-free: it has a small-order component, \
                                 so the same secret signs under eight keys with eight ids";
@@ -906,6 +923,26 @@ pub struct HeadPolicy {
     pub max_age_s: Option<u64>,
     /// Reject any head with `head_version < min_head_version`.
     pub min_head_version: u8,
+}
+
+/// The release index head a verdict's manifests were accepted under, and how fresh it had to
+/// be.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct IndexHeadFacts {
+    /// Verified monotonic sequence number.
+    pub seq: u64,
+    /// Head Unix timestamp in seconds.
+    pub issued_at: u64,
+    /// Signing release key identifier.
+    pub key_id: String,
+    /// Maximum head age enforced, in seconds; `null` when none was.
+    pub max_age_s: Option<u64>,
+    /// Lowest `seq` the caller accepts, when one was given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_seq: Option<u64>,
+    /// Whether the head was trusted as the first one seen (`--index-tofu`): no head of its
+    /// key was recorded before it and nothing else bounded its age.
+    pub first_use: bool,
 }
 
 /// Verified chain-anchor fields extracted from a v1.1 index head.

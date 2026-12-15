@@ -156,13 +156,17 @@ pub(crate) enum NamedBy {
     Variable(&'static str),
     /// A flag, such as `--cluster-key-file`.
     Flag(&'static str),
+    /// A flag that names the file's directory, or the one above it, such as `--cache-dir`.
+    DirectoryFlag(&'static str),
 }
 
 impl NamedBy {
     /// The variable or flag in backticks, as a message names it: `` `--secrets-file` ``.
     pub(crate) fn name(self) -> String {
         match self {
-            Self::Variable(name) | Self::Flag(name) => format!("`{name}`"),
+            Self::Variable(name) | Self::Flag(name) | Self::DirectoryFlag(name) => {
+                format!("`{name}`")
+            }
         }
     }
 
@@ -171,10 +175,21 @@ impl NamedBy {
     fn point_at(self) -> String {
         match self {
             Self::Variable(name) => format!("set `{name}` to"),
-            Self::Flag(name) => format!("pass `{name}`"),
+            Self::Flag(name) | Self::DirectoryFlag(name) => format!("pass `{name}`"),
         }
     }
+
+    /// A hint that names another directory for the file: "set `HIPPIUS_CONFIG` to a file in
+    /// {directory}", or "pass `--cache-dir` {directory}".
+    fn point_into(self, directory: &str) -> String {
+        let file_in = match self {
+            Self::Variable(_) | Self::Flag(_) => "a file in ",
+            Self::DirectoryFlag(_) => "",
+        };
+        format!("{} {file_in}{directory}", self.point_at())
+    }
 }
+
 /// The flags of every directory open. `O_DIRECTORY` keeps the open from blocking on a FIFO
 /// planted at the name, and `O_NOFOLLOW` refuses a symlink as the last component.
 const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
@@ -552,10 +567,7 @@ impl PrivateFile {
                     "the directory {} belongs to another user, so {what} in it cannot be trusted",
                     quote_path(dir)
                 ),
-                format!(
-                    "{} a file in a directory of the current user",
-                    named_by.point_at()
-                ),
+                named_by.point_into("a directory of the current user"),
             ));
         }
         if metadata.permissions().mode() & 0o022 != 0 {
@@ -578,6 +590,11 @@ impl PrivateFile {
     /// reads it, or `None` when it does not exist. [`PrivateFile::ensure`] has checked the
     /// directory already; [`PrivateFile::load`] checks it after this.
     pub(crate) fn read(&self) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.read_at_most(MAX_FILE_BYTES)
+    }
+
+    /// [`PrivateFile::read`] with its own size limit, `limit` bytes (a whole number of MiB).
+    pub(crate) fn read_at_most(&self, limit: usize) -> Result<Option<Zeroizing<Vec<u8>>>> {
         let Guarded {
             what,
             holds,
@@ -638,16 +655,18 @@ impl PrivateFile {
         // That relies on std's `read_to_end` filling spare capacity before it reallocates,
         // which it does today but its docs do not promise, and on the file not growing
         // between the `fstat` and the read. Cleared when dropped, whoever drops them.
-        let capacity = usize::try_from(metadata.len())
-            .map_or(MAX_FILE_BYTES, |len| len.min(MAX_FILE_BYTES))
-            + 1;
+        let capacity = usize::try_from(metadata.len()).map_or(limit, |len| len.min(limit)) + 1;
         let mut bytes = Zeroizing::new(Vec::with_capacity(capacity));
-        file.take(MAX_FILE_BYTES as u64 + 1)
+        file.take(limit as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| file_error("read", path, &e, Denied::Chmod("600", path)))?;
-        if bytes.len() > MAX_FILE_BYTES {
+        if bytes.len() > limit {
             return Err(Error::usage(
-                format!("{what} {} is larger than 1 MiB", quote_path(path)),
+                format!(
+                    "{what} {} is larger than {} MiB",
+                    quote_path(path),
+                    limit >> 20
+                ),
                 format!(
                     "check that {} is {what}, or {} another file",
                     quote_path(path),
@@ -747,10 +766,7 @@ fn not_a_directory(dir: &Path, guarded: Guarded) -> Error {
                  through one",
                 quote_path(dir)
             ),
-            format!(
-                "{} a file in the directory the symlink points to",
-                named_by.point_at()
-            ),
+            named_by.point_into("the directory the symlink points to"),
         );
     }
     Error::usage(
@@ -758,7 +774,7 @@ fn not_a_directory(dir: &Path, guarded: Guarded) -> Error {
             "{} is not a directory, so it cannot hold {what}",
             quote_path(dir)
         ),
-        format!("{} a file in a directory", named_by.point_at()),
+        named_by.point_into("a directory"),
     )
 }
 
@@ -826,10 +842,7 @@ fn file_error(action: &str, path: &Path, error: &std::io::Error, denied: Denied<
             "check that the current user can enter {} and each directory above it",
             quote_path(dir)
         ),
-        Denied::Moved(named_by) => format!(
-            "{} a file in a directory the current user can write",
-            named_by.point_at()
-        ),
+        Denied::Moved(named_by) => named_by.point_into("a directory the current user can write"),
     };
     Error::usage(message, hint)
 }

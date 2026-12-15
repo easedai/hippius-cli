@@ -6,6 +6,27 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versio
 
 ## [Unreleased]
 
+### Changed
+
+- `hipc compute app-engine verify`, `verify-quote`, `apps verify`, `apps logs`, and `apps push-secrets`:
+  - A run against a live VM needs each certificate of the AMD chain (ARK, ASK, and VCEK) in its validity period at this machine's clock, give or take one day, and an ASK that is a CA. `hipc sandbox` and the `hipc compute seal` guardian hold the chains they verify to the same rule. Recorded evidence (`--evidence-file`, `verify-quote`, and `hipc sandbox verify-receipt`) is checked at no particular time, so it still verifies after a certificate has expired.
+  - The cache directory (`--cache-dir`, or `app-engine` beside the config file) is held to the config directory's checks: a directory of the current user, not a symlink, that no one else can write. A `--cache-dir` that is not one is refused with `usage` and the `chmod 700` to run, in every mode. Each cached file is written through a new temporary file and a rename, and one in a directory that fails the checks is downloaded again.
+- `hipc compute app-engine verify` and `verify-quote`:
+  - `--index-max-age` takes at most 7776000 seconds (90 days), and a value over the default of 604800 with an empty rollback cache needs `--index-min-seq` or `--index-tofu`, as `--no-index-max-age` does.
+  - A head floor that `hipc` 0.18 recorded for the same index, in the same `--cache-dir`, only ever raises the floor of the release key, and one that does not parse is `usage`. The help says that a floor is kept per release key.
+- `hipc compute app-engine apps verify`, `apps logs`, and `apps push-secrets`:
+  - A `--min-guest-release` below the newest release the signed index lists for the attested image prints a warning, in `warnings` in JSON mode. These commands now read every indexed manifest with the flag too, and their dry run lists that read.
+  - The hint for a guest release below the minimum names the upgrade command, and no release number to pass.
+  - An app document whose `public_ip` is not an IP address is `internal`.
+
+### Added
+
+- `facts.index_head` in the App Engine verdicts: the `seq`, `issued_at`, and `key_id` of the release index head, and the age policy it met (`max_age_s`, `min_seq`, `first_use`). Text mode prints it, with the nonce source, the compose source, the manifest trust mode, and each note.
+
+### Fixed
+
+- `facts.compose.source` of `hipc compute app-engine apps verify` is `api` when the compose came from the control-plane API, as documented; it was `local`.
+
 ## [0.28.0] - 2026-12-15
 
 ### Added

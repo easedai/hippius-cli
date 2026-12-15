@@ -33,19 +33,25 @@ pub(crate) struct TrustFlags {
     /// A path or URL to a signed index-head.json; defaults to sibling index-head.json beside --trust-index
     #[arg(long, value_name = "URL_OR_PATH")]
     pub(crate) index_head: Option<String>,
-    /// Maximum age of index-head.json in seconds; defaults to 604800 (7 days)
-    #[arg(long, value_name = "SECONDS", conflicts_with = "no_index_max_age")]
+    /// Maximum age of index-head.json in seconds, up to 7776000 (90 days); defaults to 604800 (7 days), and a higher value requires a non-empty rollback cache, --index-min-seq, or --index-tofu
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        value_parser = clap::value_parser!(u64)
+            .range(..=hippius::app_verify::manifest::LONGEST_MAX_AGE_S),
+        conflicts_with = "no_index_max_age"
+    )]
     pub(crate) index_max_age: Option<u64>,
     /// Disable the 7-day index-head age check; requires a non-empty rollback cache, --index-min-seq, or --index-tofu
     #[arg(long, conflicts_with = "index_max_age")]
     pub(crate) no_index_max_age: bool,
-    /// Minimum sequence number required on index-head.json
+    /// Minimum sequence number required on index-head.json: the highest one you know was published, from a source other than the index itself
     #[arg(long, value_name = "SEQ", value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) index_min_seq: Option<u64>,
-    /// Trust the first index-head.json on an empty rollback cache when --no-index-max-age is set
+    /// Trust the first index-head.json on an empty rollback cache when --no-index-max-age or an --index-max-age over 604800 is set
     #[arg(long)]
     pub(crate) index_tofu: bool,
-    /// A directory to cache downloaded manifests, OVMF images, VCEK certificates, and head seq; defaults to ~/.hippius/app-engine
+    /// A directory of your own that no one else can write, not a symlink, to cache downloaded manifests, OVMF images, VCEK certificates, and the highest head seq seen per release key; created when missing; defaults to ~/.hippius/app-engine
     #[arg(long, value_name = "PATH")]
     pub(crate) cache_dir: Option<PathBuf>,
     /// Downgrade a measured kernel absent from the built-in kernel table to a residual warning
@@ -153,10 +159,10 @@ pub(crate) struct AppLiveVerify {
     /// Expected 64-hex SHA-256 digest of the measured compose; the API's compose is compared against the services when it has this digest, else the verdict stops at launched
     #[arg(long, value_name = "HEX", value_parser = sha256_hex_arg, conflicts_with = "trust_api_compose")]
     pub(crate) compose_sha256: Option<[u8; 32]>,
-    /// Use the compose and TLS port returned by the control-plane API instead of a local --compose-file
+    /// Use the compose and TLS port returned by the control-plane API instead of a local --compose-file; the verdict's compose.source is then api
     #[arg(long)]
     pub(crate) trust_api_compose: bool,
-    /// Minimum guest components release number accepted; defaults to the newest release the signed index lists for the attested image
+    /// Minimum guest components release number accepted; defaults to the newest release the signed index lists for the attested image, and a lower one prints a warning
     #[arg(long, value_name = "RELEASE")]
     pub(crate) min_guest_release: Option<u64>,
 }
@@ -180,7 +186,7 @@ pub(crate) struct AppLogs {
     /// Return at most the last N log lines, 1 to 10000
     #[arg(long, value_name = "LINES", value_parser = clap::value_parser!(u32).range(1..=10_000))]
     pub(crate) tail: Option<u32>,
-    /// Minimum guest components release number accepted; defaults to the newest release the signed index lists for the attested image
+    /// Minimum guest components release number accepted; defaults to the newest release the signed index lists for the attested image, and a lower one prints a warning
     #[arg(long, value_name = "RELEASE")]
     pub(crate) min_guest_release: Option<u64>,
 }
@@ -201,7 +207,7 @@ pub(crate) struct AppPushSecrets {
     /// Return right after POST /secrets succeeds without waiting for the compose to reach running
     #[arg(long)]
     pub(crate) no_wait: bool,
-    /// Minimum guest components release number accepted; defaults to the newest release the signed index lists for the attested image
+    /// Minimum guest components release number accepted; defaults to the newest release the signed index lists for the attested image, and a lower one prints a warning
     #[arg(long, value_name = "RELEASE")]
     pub(crate) min_guest_release: Option<u64>,
 }

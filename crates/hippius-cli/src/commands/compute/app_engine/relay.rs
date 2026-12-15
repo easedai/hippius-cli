@@ -2,15 +2,17 @@
 //! `APP_ENGINE_KDS`) pinned to Hippius release key `v1` and embedded AMD roots.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use hippius::app_verify::{
-    DEFAULT_EVIDENCE_PORT, Evidence, EvidenceBytes, HeadPolicy, MAX_OVMF_BYTES, MAX_VCEK_BYTES,
-    PINNED_RELEASE_KEY_V1_HEX, ReleaseKey, TrustRoots, TrustedManifest, TrustedManifests,
-    VerifiedHead, VerifiedIndex, check_and_advance_head_floor, is_unset_hint, kds_vcek_candidates,
-    manifest, parse_report, ratls, read_cached_blob, unix_now_secs, vcek_validates,
-    verify_index_with_head, verity_root_from_cmdline, write_cached_blob,
+    ChainTime, DEFAULT_EVIDENCE_PORT, Evidence, EvidenceBytes, HeadPolicy, IndexHeadFacts,
+    MAX_OVMF_BYTES, MAX_VCEK_BYTES, PINNED_RELEASE_KEY_V1_HEX, ReleaseKey, TrustRoots,
+    TrustedManifest, TrustedManifests, VerifiedHead, VerifiedIndex, check_and_advance_head_floor,
+    is_unset_hint, kds_vcek_candidates, manifest, parse_report, ratls, read_cached_blob,
+    unix_now_secs, vcek_validates, verify_index_with_head, verity_root_from_cmdline,
+    write_cached_blob,
 };
 use hippius::routes::compute;
 use hippius::{Client, ConfigFile, Error, Failure, Request, Result, phrase, sha256_hex};
@@ -71,6 +73,20 @@ pub(super) fn app_request(vm_id: &str) -> Request {
         .listed_by(APPS_LIST_COMMAND)
 }
 
+/// The app's public IP address, or `None` before the VM has one.
+pub(super) fn public_ip(app: &compute::App) -> Result<Option<IpAddr>> {
+    let given = app.public_ip.as_deref().filter(|ip| !ip.is_empty());
+    let parse = |ip: &str| {
+        ip.parse().map_err(|_| {
+            let shown = phrase::quote(ip);
+            Error::internal(format!(
+                "the app document's `public_ip` {shown} is not an IP address"
+            ))
+        })
+    };
+    given.map(parse).transpose()
+}
+
 pub(super) fn index_request() -> Request {
     Request::to(&compute::APP_ENGINE_MANIFEST, [&"index.json"])
         .about("get the App Engine release index")
@@ -85,22 +101,30 @@ pub(super) fn head_request() -> Request {
 /// gives, or, by default, the newest one the signed index lists for each image, so a release
 /// published for another image does not refuse a VM that has no upgrade to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum GuestFloor {
-    Given(u64),
-    NewestPerImage(BTreeMap<String, u64>),
+pub(super) struct GuestFloor {
+    /// `--min-guest-release`.
+    pub(super) given: Option<u64>,
+    /// The newest release the index lists for each image.
+    pub(super) newest: BTreeMap<String, u64>,
 }
 
 impl GuestFloor {
     /// The floor for a VM attested to run `image`. An image the index does not list (or
     /// none, when attestation stopped before the manifest) gets the newest release of any.
     pub(super) fn for_image(&self, image: Option<&str>) -> u64 {
-        match self {
-            Self::Given(min) => *min,
-            Self::NewestPerImage(newest) => match image.and_then(|i| newest.get(i)) {
-                Some(release) => *release,
-                None => newest.values().copied().max().unwrap_or(0),
-            },
-        }
+        let of_image = || image.and_then(|i| self.newest.get(i)).copied();
+        let of_any = || self.newest.values().copied().max().unwrap_or(0);
+        self.given.or_else(of_image).unwrap_or_else(of_any)
+    }
+
+    /// The warning for a `--min-guest-release` below the newest release the index lists for
+    /// the attested `image`.
+    pub(super) fn behind_warning(&self, image: Option<&str>) -> Option<String> {
+        let (given, image) = (self.given?, image?);
+        let newest = self.newest.get(image).filter(|newest| **newest > given)?;
+        Some(format!(
+            "`--min-guest-release {given}` is below `{newest}`, the newest release the signed index lists for `{image}`"
+        ))
     }
 }
 
@@ -111,7 +135,6 @@ pub(super) struct RelayWarm {
     manifests: BTreeMap<String, Vec<u8>>,
     ovmfs: BTreeMap<String, Vec<u8>>,
     vceks: BTreeMap<String, Vec<u8>>,
-    newest_guest_release: Option<BTreeMap<String, u64>>,
     /// Where manifests are kept by SHA-256 between runs: the head floor's directory.
     cache_dir: PathBuf,
 }
@@ -157,7 +180,6 @@ impl RelayWarm {
             manifests: BTreeMap::new(),
             ovmfs: BTreeMap::new(),
             vceks: BTreeMap::new(),
-            newest_guest_release: None,
             cache_dir,
         })
     }
@@ -166,39 +188,48 @@ impl RelayWarm {
     /// else the highest `guest_release` of each image across every active (non-revoked)
     /// manifest in the verified release index, failing closed if any active manifest is
     /// missing or invalid: a manifest this build cannot parse needs a newer `hipc` first.
+    /// With `override_min` the newest releases decide only [`GuestFloor::behind_warning`], so
+    /// a manifest that cannot be read is left out.
     pub(super) fn resolve_min_guest_release(
         &mut self,
         ctx: &Context<'_>,
         client: &Client,
         override_min: Option<u64>,
     ) -> Result<GuestFloor> {
-        if let Some(explicit) = override_min {
-            return Ok(GuestFloor::Given(explicit));
-        }
-        if let Some(cached) = &self.newest_guest_release {
-            return Ok(GuestFloor::NewestPerImage(cached.clone()));
-        }
         let shas: Vec<String> = self.index.manifests.clone();
         let mut newest = BTreeMap::new();
         for sha in &shas {
-            let Some(bytes) = self.ensure_manifest(ctx, client, sha)? else {
-                return Err(validation_err(format!(
-                    "indexed manifest `{sha}` is unavailable on the manifest relay"
-                )));
-            };
-            let tm = match TrustedManifest::parse(&bytes) {
-                Ok(parsed) => parsed,
-                Err(e) => {
-                    return Err(validation_err(format!(
-                        "indexed manifest `{sha}` failed validation: {e}"
-                    )));
+            match self.indexed_release(ctx, client, sha) {
+                Ok((image, listed)) => {
+                    let release = newest.entry(image).or_insert(0);
+                    *release = listed.max(*release);
                 }
-            };
-            let release = newest.entry(tm.manifest.image).or_insert(0);
-            *release = tm.manifest.guest_release.max(*release);
+                Err(_) if override_min.is_some() => {}
+                Err(e) => return Err(e),
+            }
         }
-        self.newest_guest_release = Some(newest.clone());
-        Ok(GuestFloor::NewestPerImage(newest))
+        Ok(GuestFloor {
+            given: override_min,
+            newest,
+        })
+    }
+
+    /// The image and `guest_release` of the indexed manifest `sha`.
+    fn indexed_release(
+        &mut self,
+        ctx: &Context<'_>,
+        client: &Client,
+        sha: &str,
+    ) -> Result<(String, u64)> {
+        let Some(bytes) = self.ensure_manifest(ctx, client, sha)? else {
+            return Err(validation_err(format!(
+                "indexed manifest `{sha}` is unavailable on the manifest relay"
+            )));
+        };
+        let parsed = TrustedManifest::parse(&bytes).map_err(|e| {
+            validation_err(format!("indexed manifest `{sha}` failed validation: {e}"))
+        })?;
+        Ok((parsed.manifest.image, parsed.manifest.guest_release))
     }
 
     /// Pre-warms the newest indexed manifest and its OVMF image before opening `:9443`.
@@ -308,7 +339,8 @@ impl RelayWarm {
                     }
                 }
             }
-            let fetched_vceks = self.ensure_vcek(ctx, client, cfg, &eb);
+            let time = ChainTime::live_now().map_err(Error::internal)?;
+            let fetched_vceks = self.ensure_vcek(ctx, client, cfg, (&eb, time));
             let manifests = self.trusted_manifests()?;
             let ovmf_images = self.ovmfs.values().cloned().collect();
             return Ok(WarmedEvidence {
@@ -334,7 +366,17 @@ impl RelayWarm {
             .map(|r| (r.clone(), None))
             .collect();
         TrustedManifests::from_index_available(&self.index, &available)
-            .map(|tm| tm.with_withdrawn(self.head.seq, withdrawn))
+            .map(|tm| {
+                tm.with_withdrawn(self.head.seq, withdrawn)
+                    .with_index_head(IndexHeadFacts {
+                        seq: self.head.seq,
+                        issued_at: self.head.issued_at,
+                        key_id: self.head.key_id.clone(),
+                        max_age_s: Some(manifest::DEFAULT_MAX_AGE_S),
+                        min_seq: None,
+                        first_use: false,
+                    })
+            })
             .map_err(validation_err)
     }
 
@@ -343,7 +385,7 @@ impl RelayWarm {
         ctx: &Context<'_>,
         client: &Client,
         cfg: &RelayConfig,
-        eb: &EvidenceBytes,
+        (eb, time): (&EvidenceBytes, ChainTime),
     ) -> Vec<Vec<u8>> {
         let Ok(parsed) = parse_report(&eb.report) else {
             return Vec::new();
@@ -354,7 +396,7 @@ impl RelayWarm {
                 .roots
                 .roots()
                 .iter()
-                .any(|r| vcek_validates(&parsed, r.product, der, chain, &cfg.roots))
+                .any(|r| vcek_validates(&parsed, r.product, der, chain, (&cfg.roots, time)))
         {
             return Vec::new();
         }
@@ -378,7 +420,7 @@ impl RelayWarm {
             if let Ok(resp) = ctx.send(client, &req) {
                 let der = resp.into_bytes();
                 if der.len() <= MAX_VCEK_BYTES
-                    && vcek_validates(&parsed, cand.product, &der, chain, &cfg.roots)
+                    && vcek_validates(&parsed, cand.product, &der, chain, (&cfg.roots, time))
                 {
                     self.vceks.insert(cand.url, der.clone());
                     return vec![der];
@@ -659,6 +701,25 @@ mod tests {
         assert_eq!(w_kds2.fetched_vceks.len(), 1);
     }
 
+    #[test]
+    fn the_apps_public_ip_must_be_an_ip_address() {
+        use serde_json::json;
+
+        let app = |doc: serde_json::Value| hippius::view_of::<compute::App>(&doc);
+        for doc in [json!({}), json!({"public_ip": ""})] {
+            assert_eq!(public_ip(&app(doc)).unwrap(), None);
+        }
+        for ip in ["203.0.113.7", "2001:db8::7"] {
+            let parsed = public_ip(&app(json!({"public_ip": ip}))).unwrap().unwrap();
+            assert_eq!(parsed.to_string(), ip);
+        }
+        for bad in ["localhost", "203.0.113.7:22", "a b"] {
+            let refused = public_ip(&app(json!({"public_ip": bad}))).unwrap_err();
+            assert_eq!(refused.code(), Code::Internal);
+            assert!(refused.message().contains("is not an IP address"));
+        }
+    }
+
     /// Issue 145: a manifest is kept by its SHA-256 between runs, so a second run reads it
     /// from the cache directory and not from the API.
     #[test]
@@ -802,11 +863,23 @@ mod tests {
                 warm.resolve_min_guest_release(ctx, &client, None).unwrap(),
                 floor
             );
+            assert_eq!(floor.behind_warning(Some("hippius-app-ubuntu-26.04")), None);
+            // A given minimum decides, and one below the image's newest release is warned of.
+            let given = warm
+                .resolve_min_guest_release(ctx, &client, Some(98))
+                .unwrap();
+            assert_eq!(given.for_image(Some("hippius-app-ubuntu-26.04")), 98);
             assert_eq!(
-                warm.resolve_min_guest_release(ctx, &client, Some(1))
-                    .unwrap(),
-                GuestFloor::Given(1)
+                given
+                    .behind_warning(Some("hippius-app-ubuntu-26.04"))
+                    .as_deref(),
+                Some(
+                    "`--min-guest-release 98` is below `99`, the newest release the signed index lists for `hippius-app-ubuntu-26.04`"
+                )
             );
+            for image in [Some("hippius-app-ubuntu-24.04"), Some("unlisted"), None] {
+                assert_eq!(given.behind_warning(image), None);
+            }
 
             phase.store(1, Ordering::Relaxed);
             let err = RelayWarm::fetch_index(ctx, &client, cfg)
@@ -829,6 +902,11 @@ mod tests {
                 phase.store(p, Ordering::Relaxed);
                 let mut w_err = RelayWarm::fetch_index(ctx, &client, cfg).unwrap();
                 assert!(w_err.resolve_min_guest_release(ctx, &client, None).is_err());
+                // With a minimum given, a manifest that cannot be read decides nothing.
+                let given = w_err
+                    .resolve_min_guest_release(ctx, &client, Some(2))
+                    .unwrap();
+                assert_eq!((given.given, given.newest.len()), (Some(2), 0));
             }
         });
     }

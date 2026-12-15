@@ -6033,7 +6033,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Maximum age of index-head.json in seconds; defaults to 604800 (7 days)"
+          "help": "Maximum age of index-head.json in seconds, up to 7776000 (90 days); defaults to 604800 (7 days), and a higher value requires a non-empty rollback cache, --index-min-seq, or --index-tofu"
         },
         {
           "name": "--no-index-max-age",
@@ -6051,7 +6051,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Minimum sequence number required on index-head.json"
+          "help": "Minimum sequence number required on index-head.json: the highest one you know was published, from a source other than the index itself"
         },
         {
           "name": "--index-tofu",
@@ -6060,7 +6060,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Trust the first index-head.json on an empty rollback cache when --no-index-max-age is set"
+          "help": "Trust the first index-head.json on an empty rollback cache when --no-index-max-age or an --index-max-age over 604800 is set"
         },
         {
           "name": "--cache-dir",
@@ -6069,7 +6069,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "A directory to cache downloaded manifests, OVMF images, VCEK certificates, and head seq; defaults to ~/.hippius/app-engine"
+          "help": "A directory of your own that no one else can write, not a symlink, to cache downloaded manifests, OVMF images, VCEK certificates, and the highest head seq seen per release key; created when missing; defaults to ~/.hippius/app-engine"
         },
         {
           "name": "--allow-unknown-kernel",
@@ -6234,7 +6234,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Maximum age of index-head.json in seconds; defaults to 604800 (7 days)"
+          "help": "Maximum age of index-head.json in seconds, up to 7776000 (90 days); defaults to 604800 (7 days), and a higher value requires a non-empty rollback cache, --index-min-seq, or --index-tofu"
         },
         {
           "name": "--no-index-max-age",
@@ -6252,7 +6252,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Minimum sequence number required on index-head.json"
+          "help": "Minimum sequence number required on index-head.json: the highest one you know was published, from a source other than the index itself"
         },
         {
           "name": "--index-tofu",
@@ -6261,7 +6261,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Trust the first index-head.json on an empty rollback cache when --no-index-max-age is set"
+          "help": "Trust the first index-head.json on an empty rollback cache when --no-index-max-age or an --index-max-age over 604800 is set"
         },
         {
           "name": "--cache-dir",
@@ -6270,7 +6270,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "A directory to cache downloaded manifests, OVMF images, VCEK certificates, and head seq; defaults to ~/.hippius/app-engine"
+          "help": "A directory of your own that no one else can write, not a symlink, to cache downloaded manifests, OVMF images, VCEK certificates, and the highest head seq seen per release key; created when missing; defaults to ~/.hippius/app-engine"
         },
         {
           "name": "--allow-unknown-kernel",
@@ -6680,7 +6680,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Use the compose and TLS port returned by the control-plane API instead of a local --compose-file"
+          "help": "Use the compose and TLS port returned by the control-plane API instead of a local --compose-file; the verdict's compose.source is then api"
         },
         {
           "name": "--min-guest-release",
@@ -6689,7 +6689,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Minimum guest components release number accepted; defaults to the newest release the signed index lists for the attested image"
+          "help": "Minimum guest components release number accepted; defaults to the newest release the signed index lists for the attested image, and a lower one prints a warning"
         }
       ],
       "required_groups": [
@@ -6801,7 +6801,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Minimum guest components release number accepted; defaults to the newest release the signed index lists for the attested image"
+          "help": "Minimum guest components release number accepted; defaults to the newest release the signed index lists for the attested image, and a lower one prints a warning"
         }
       ],
       "required_groups": [],
@@ -6895,7 +6895,7 @@ expression: "serde_json::to_string_pretty(&document).unwrap()"
           "repeats": false,
           "possible_values": [],
           "default": null,
-          "help": "Minimum guest components release number accepted; defaults to the newest release the signed index lists for the attested image"
+          "help": "Minimum guest components release number accepted; defaults to the newest release the signed index lists for the attested image, and a lower one prints a warning"
         }
       ],
       "required_groups": [],

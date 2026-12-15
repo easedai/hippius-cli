@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hippius::app_verify::{
-    DEFAULT_KDS_BASE_URL, FetchError, HeadFloorError, HeadPolicy, MAX_OVMF_BYTES, MAX_VCEK_BYTES,
-    ReleaseKey, TrustRoots, TrustedManifest, TrustedManifests, VerifiedHead, VerifiedIndex,
-    check_and_advance_head_floor, fetch_public_url, hex32, is_unset_hint, kds_vcek_candidates,
-    load_cached_head_state, manifest, parse_report, read_cached_blob, unix_now_secs,
-    vcek_validates, verify_index_with_head, write_cached_blob,
+    ChainTime, DEFAULT_KDS_BASE_URL, FetchError, HeadFloorError, HeadPolicy, IndexHeadFacts,
+    MAX_OVMF_BYTES, MAX_VCEK_BYTES, ReleaseKey, TrustRoots, TrustedManifest, TrustedManifests,
+    VerifiedHead, VerifiedIndex, check_and_advance_head_floor, fetch_public_url, hex32,
+    is_unset_hint, kds_vcek_candidates, manifest, merge_location_head_floor, parse_report,
+    read_cached_blob, unix_now_secs, vcek_validates, verify_index_with_head, write_cached_blob,
 };
 use hippius::{Error, Failure, Result, phrase, sha256_hex};
 
@@ -208,6 +208,22 @@ pub(super) fn effective_cache_dir(flags: &TrustFlags) -> Result<PathBuf> {
     Ok(cache_dir_from_config(&cfg))
 }
 
+/// The refusal of an age limit that cannot stand alone when the cache holds no floor.
+fn loose_age_without_floor(flags: &TrustFlags) -> Error {
+    let given = if flags.no_index_max_age {
+        "`--no-index-max-age`".to_owned()
+    } else {
+        let default = manifest::DEFAULT_MAX_AGE_S;
+        format!("`--index-max-age` over {default} seconds")
+    };
+    Error::usage(
+        format!(
+            "{given} with an empty rollback cache requires `--index-min-seq` or `--index-tofu`"
+        ),
+        "pass `--index-min-seq <SEQ>` with the highest head seq you know was published, or `--index-tofu` to trust the first head",
+    )
+}
+
 pub(super) fn load_indexed_manifests(
     flags: &TrustFlags,
     (index_loc, head_loc, keys, live): (&str, &str, &[ReleaseKey], bool),
@@ -248,26 +264,16 @@ pub(super) fn load_indexed_manifests(
     };
     let (verified_idx, verified_head): (VerifiedIndex, VerifiedHead) =
         verify_index_with_head(&index_bytes, &head_bytes, keys, policy).map_err(validation_err)?;
-    let scope = format!("release-key:{}", verified_head.key_id);
-    let (cur_seq, cur_ver) = load_cached_head_state(&cache_dir, &scope);
-    let (legacy_seq, legacy_ver) = load_cached_head_state(&cache_dir, index_loc);
-    let prior_seq = cur_seq.max(legacy_seq);
-    let prior_ver = cur_ver.max(legacy_ver);
     let rollback_hint = (!live).then_some(REPLAY_FLOOR_HINT);
     let key_id = verified_head.key_id.as_str();
-    if legacy_seq > cur_seq || legacy_ver > cur_ver {
-        check_and_advance_head_floor(&cache_dir, "--cache-dir", key_id, prior_seq, prior_ver)
-            .map_err(|e| head_floor_error(e, rollback_hint))?;
-    }
-    if flags.no_index_max_age
-        && prior_seq == 0
-        && flags.index_min_seq.is_none()
-        && !flags.index_tofu
-    {
-        return Err(Error::usage(
-            "`--no-index-max-age` with an empty rollback cache requires `--index-min-seq` or `--index-tofu`",
-            "pass `--index-min-seq <SEQ>` with the lowest head seq you accept, or `--index-tofu` to trust the first head",
-        ));
+    let (prior_seq, _) = merge_location_head_floor(&cache_dir, "--cache-dir", key_id, index_loc)
+        .map_err(|e| head_floor_error(e, rollback_hint))?;
+    // An age limit over the default bounds a head the caller has never seen too loosely to
+    // stand alone, as no limit does.
+    let loose_age = max_age_s.is_none_or(|age| age > manifest::DEFAULT_MAX_AGE_S);
+    let first_use = loose_age && prior_seq == 0 && flags.index_min_seq.is_none();
+    if first_use && !flags.index_tofu {
+        return Err(loose_age_without_floor(flags));
     }
     check_and_advance_head_floor(
         &cache_dir,
@@ -307,7 +313,17 @@ pub(super) fn load_indexed_manifests(
         withdrawn.insert(rev.clone(), root);
     }
     TrustedManifests::from_index_available(&verified_idx, available)
-        .map(|tm| tm.with_withdrawn(verified_head.seq, withdrawn))
+        .map(|tm| {
+            tm.with_withdrawn(verified_head.seq, withdrawn)
+                .with_index_head(IndexHeadFacts {
+                    seq: verified_head.seq,
+                    issued_at: verified_head.issued_at,
+                    key_id: verified_head.key_id,
+                    max_age_s,
+                    min_seq: flags.index_min_seq,
+                    first_use,
+                })
+        })
         .map_err(validation_err)
 }
 
@@ -355,11 +371,17 @@ pub(super) fn load_missing_ovmfs(
 
 pub(super) fn resolve_public_vceks(
     certs: &ReportCerts<'_>,
-    roots: &TrustRoots,
+    (roots, time): (&TrustRoots, ChainTime),
     cache_dir: Option<&Path>,
     timeout: Duration,
 ) -> Vec<Vec<u8>> {
-    resolve_vceks_from(DEFAULT_KDS_BASE_URL, certs, roots, cache_dir, timeout)
+    resolve_vceks_from(
+        DEFAULT_KDS_BASE_URL,
+        certs,
+        (roots, time),
+        cache_dir,
+        timeout,
+    )
 }
 
 /// The VCEK certificates the AMD KDS at `kds_base_url` gives for the report. Best effort: a
@@ -368,7 +390,7 @@ pub(super) fn resolve_public_vceks(
 pub(super) fn resolve_vceks_from(
     kds_base_url: &str,
     certs: &ReportCerts<'_>,
-    roots: &TrustRoots,
+    (roots, time): (&TrustRoots, ChainTime),
     cache_dir: Option<&Path>,
     timeout: Duration,
 ) -> Vec<Vec<u8>> {
@@ -380,7 +402,7 @@ pub(super) fn resolve_vceks_from(
         && roots
             .roots()
             .iter()
-            .any(|r| vcek_validates(&parsed, r.product, der, chain, roots))
+            .any(|r| vcek_validates(&parsed, r.product, der, chain, (roots, time)))
     {
         return Vec::new();
     }
@@ -389,13 +411,13 @@ pub(super) fn resolve_vceks_from(
         let key = format!("{}.der", sha256_hex(cand.url.as_bytes()));
         if let Some(cache) = cache_dir
             && let Some(cached) = read_cached_blob(cache, "vcek", &key, None)
-            && vcek_validates(&parsed, cand.product, &cached, chain, roots)
+            && vcek_validates(&parsed, cand.product, &cached, chain, (roots, time))
         {
             out.push(cached);
             return out;
         }
         if let Ok(der) = fetch_public_url(&cand.url, MAX_VCEK_BYTES, timeout)
-            && vcek_validates(&parsed, cand.product, &der, chain, roots)
+            && vcek_validates(&parsed, cand.product, &der, chain, (roots, time))
         {
             if let Some(cache) = cache_dir {
                 write_cached_blob(cache, "vcek", &key, &der);
@@ -653,6 +675,7 @@ mod tests {
         .unwrap();
         assert_eq!(refused.code(), hippius::Code::Usage);
         assert!(refused.hint().unwrap().contains("--index-tofu"));
+        check_longer_max_age(fx, (u_idx, u_hd), keys, timeout);
         no_age_empty.index_tofu = true;
         drop(
             load_indexed_manifests(
@@ -665,6 +688,72 @@ mod tests {
             .unwrap(),
         );
         check_legacy_floor_migration(fx, (u_idx, u_hd), keys, no_age_empty, timeout);
+    }
+
+    /// An `--index-max-age` over the default needs what `--no-index-max-age` needs, and the
+    /// head's facts name the policy that let it through.
+    fn check_longer_max_age(
+        fx: &AttestedEnv,
+        (u_idx, u_hd): (&str, &str),
+        keys: &[ReleaseKey],
+        timeout: Duration,
+    ) {
+        let default = manifest::DEFAULT_MAX_AGE_S;
+        let load = |name: &str, age, min_seq, tofu| {
+            let flags = TrustFlags {
+                manifest_files: Vec::new(),
+                pin_file: None,
+                manifests: None,
+                ovmf_files: Vec::new(),
+                trust_index: None,
+                release_keys: Vec::new(),
+                index_head: None,
+                index_max_age: Some(age),
+                no_index_max_age: false,
+                index_min_seq: min_seq,
+                index_tofu: tofu,
+                cache_dir: Some(fx.dir.path().join(name)),
+                allow_unknown_kernel: false,
+            };
+            let index = (u_idx, u_hd, keys, false);
+            load_indexed_manifests(&flags, index, &mut Vec::new(), None, timeout)
+        };
+        let refused = load("age-none", default + 1, None, false).err().unwrap();
+        assert_eq!(refused.code(), Code::Usage);
+        let message = refused.message();
+        assert!(
+            message.starts_with("`--index-max-age` over 604800 seconds with an empty"),
+            "{message}"
+        );
+        for (name, age, min_seq, tofu, first_use) in [
+            ("age-default", default, None, false, false),
+            ("age-min", default + 1, Some(1), false, false),
+            ("age-tofu", default + 1, None, true, true),
+            // The cache now holds the head's seq.
+            ("age-tofu", default + 1, None, false, false),
+        ] {
+            let loaded = load(name, age, min_seq, tofu).unwrap();
+            let head = loaded.index_head().unwrap();
+            assert_eq!(head.key_id, keys[0].id());
+            assert_eq!(
+                (head.max_age_s, head.min_seq, head.first_use),
+                (Some(age), min_seq, first_use)
+            );
+        }
+    }
+
+    /// The floor file hipc 0.18 kept for the index at `location`.
+    fn seed_location_floor(cache: &Path, location: &str, seq: u64, head_version: u8) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let heads = cache.join("heads");
+        std::fs::create_dir_all(&heads).unwrap();
+        let file = heads.join(format!("{}.json", sha256_hex(location.as_bytes())));
+        let floor = format!("{{\"seq\":{seq},\"head_version\":{head_version}}}\n");
+        std::fs::write(&file, floor).unwrap();
+        for (path, mode) in [(cache, 0o700), (&heads, 0o700), (&file, 0o600)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
     }
 
     fn check_legacy_floor_migration(
@@ -692,7 +781,7 @@ mod tests {
         let hd5_loc = hd5_path.to_string_lossy().into_owned();
         // Seed legacy floor at seq=2, load head at seq=5 (migrates 2 -> advances to 5), then rerun
         // at seq=5 while legacy seq=2 remains on disk (must NOT reject 2 < 5).
-        hippius::app_verify::store_cached_head_state(&migrate_adv_cache, &idx5_loc, 2, 1);
+        seed_location_floor(&migrate_adv_cache, &idx5_loc, 2, 1);
         let keys5 = [rk5];
         for _ in 0..2 {
             drop(
@@ -707,7 +796,7 @@ mod tests {
             );
         }
         let legacy_cache = fx.dir.path().join("legacy-floor-cache");
-        hippius::app_verify::store_cached_head_state(&legacy_cache, u_idx, 99, 2);
+        seed_location_floor(&legacy_cache, u_idx, 99, 2);
         let legacy_flags = TrustFlags {
             manifest_files: Vec::new(),
             pin_file: None,
@@ -832,7 +921,7 @@ mod tests {
                     ask: &ask,
                     ark: &ark
                 },
-                &fx.roots,
+                (&fx.roots, ChainTime::Recorded),
                 None,
                 timeout,
             )
@@ -848,7 +937,7 @@ mod tests {
                     ask: &ask,
                     ark: &ark
                 },
-                &fx.roots,
+                (&fx.roots, ChainTime::Recorded),
                 None,
                 timeout,
             )
@@ -865,7 +954,7 @@ mod tests {
                     ask: &ask,
                     ark: &ark
                 },
-                &fx.roots,
+                (&fx.roots, ChainTime::Recorded),
                 None,
                 timeout,
             )
@@ -884,7 +973,7 @@ mod tests {
                 ask: &ask,
                 ark: &ark,
             },
-            &fx.roots,
+            (&fx.roots, ChainTime::Recorded),
             Some(cache),
             timeout,
         );
@@ -901,7 +990,7 @@ mod tests {
                 ask: &ask,
                 ark: &ark,
             },
-            &fx.roots,
+            (&fx.roots, ChainTime::Recorded),
             Some(cache),
             timeout,
         );

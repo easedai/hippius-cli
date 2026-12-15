@@ -14,8 +14,8 @@ use sha2::{Digest as _, Sha256, Sha384};
 use zeroize::Zeroizing;
 
 use crate::app_verify::amd::{
-    CertInputs, MAX_VCEK_BYTES, Product, ReportTcbs, TrustRoots, builtin_floor, check_tcb, ct_eq,
-    kds_vcek_candidates, parse_report, vcek_validates, verify_chain,
+    CertInputs, ChainTime, MAX_VCEK_BYTES, Product, ReportTcbs, TrustRoots, builtin_floor,
+    check_tcb, ct_eq, kds_vcek_candidates, parse_report, vcek_validates, verify_chain,
 };
 use crate::app_verify::cbor::{Cbor, decode_canonical, encode_canonical};
 use crate::app_verify::der::take_tlv;
@@ -1634,8 +1634,11 @@ impl<'a> LocalGuardianEngine<'a> {
             .map_err(|e| (GuardianDenyReason::BadReport, format!("SNP report: {e}")))?;
         let chain_pair = split_supplied_vcek_chain(&req.vcek_chain)
             .map_err(|e| (GuardianDenyReason::BadChain, e))?;
+        let time = ChainTime::Live {
+            now_unix: unix_now_secs().unwrap_or(0),
+        };
         let fetched_vceks = if chain_pair.vcek.is_none() {
-            self.fetch_kds_vceks(&report, chain_pair.ask.as_deref())
+            self.fetch_kds_vceks(&report, chain_pair.ask.as_deref(), time)
         } else {
             Vec::new()
         };
@@ -1645,7 +1648,7 @@ impl<'a> LocalGuardianEngine<'a> {
             ark_der: None,
             fetched_vceks,
         };
-        let chain = verify_chain(&report, &certs, &self.cfg.roots).map_err(|e| {
+        let chain = verify_chain(&report, &certs, &self.cfg.roots, time).map_err(|e| {
             let reason =
                 if e.contains("does not sign this report") || e.contains("report signature") {
                     GuardianDenyReason::BadReport
@@ -1698,6 +1701,7 @@ impl<'a> LocalGuardianEngine<'a> {
         &self,
         report: &crate::app_verify::amd::ParsedReport,
         ask_der: Option<&[u8]>,
+        time: ChainTime,
     ) -> Vec<Vec<u8>> {
         let ask_owned = ask_der.map(<[u8]>::to_vec);
         let chain_pair = (&ask_owned, &None);
@@ -1705,12 +1709,24 @@ impl<'a> LocalGuardianEngine<'a> {
             let cache_name = format!("{}.der", hex(&Sha256::digest(cand.url.as_bytes())));
             if let Some(cache) = self.cfg.cache_dir.as_deref()
                 && let Some(cached) = read_cached_blob(cache, "vcek", &cache_name, None)
-                && vcek_validates(report, cand.product, &cached, chain_pair, &self.cfg.roots)
+                && vcek_validates(
+                    report,
+                    cand.product,
+                    &cached,
+                    chain_pair,
+                    (&self.cfg.roots, time),
+                )
             {
                 return vec![cached];
             }
             if let Ok(der) = fetch_public_url(&cand.url, MAX_VCEK_BYTES, self.cfg.fetch_timeout)
-                && vcek_validates(report, cand.product, &der, chain_pair, &self.cfg.roots)
+                && vcek_validates(
+                    report,
+                    cand.product,
+                    &der,
+                    chain_pair,
+                    (&self.cfg.roots, time),
+                )
             {
                 if let Some(cache) = self.cfg.cache_dir.as_deref() {
                     write_cached_blob(cache, "vcek", &cache_name, &der);

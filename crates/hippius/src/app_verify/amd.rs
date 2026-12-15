@@ -427,6 +427,56 @@ pub(crate) struct CertInputs {
     pub(crate) fetched_vceks: Vec<Vec<u8>>,
 }
 
+/// How far the verifier's clock may be off when a certificate's validity period is checked,
+/// in seconds: one day. AMD's KDS signs a VCEK when it is asked for one, so a certificate may
+/// be minutes old and a clock that runs behind must not refuse it. Arbitrary otherwise, and
+/// small beside the 7 years of a VCEK and the 25 of an ARK or ASK.
+pub(crate) const CERT_CLOCK_SKEW_S: i64 = 24 * 3600;
+
+/// The time the validity periods of a certificate chain are checked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainTime {
+    /// A check of a machine that answers now, at `now_unix` on the verifier's clock (Unix
+    /// seconds): each certificate must be in its validity period, give or take a day.
+    Live {
+        /// The verifier's clock, in Unix seconds.
+        now_unix: u64,
+    },
+    /// A check of evidence, a quote or a receipt recorded earlier. The report was signed
+    /// while it was recorded, which the document does not date, so the verifier's clock does
+    /// not apply and a record stays verifiable after its certificates end.
+    Recorded,
+}
+
+impl ChainTime {
+    /// A live check at the verifier's clock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the system clock is set before 1970-01-01 UTC.
+    pub fn live_now() -> Result<Self, String> {
+        super::fetch::unix_now_secs().map(|now_unix| Self::Live { now_unix })
+    }
+}
+
+/// Checks that `time` is in the validity period of `cert`, which `name` names.
+fn check_validity(cert: &ParsedCert<'_>, time: ChainTime, name: &str) -> Result<(), String> {
+    let ChainTime::Live { now_unix } = time else {
+        return Ok(());
+    };
+    let now = i64::try_from(now_unix).unwrap_or(i64::MAX);
+    let wrong = if now.saturating_add(CERT_CLOCK_SKEW_S) < cert.not_before_unix {
+        "is not valid yet"
+    } else if now.saturating_sub(CERT_CLOCK_SKEW_S) > cert.not_after_unix {
+        "has expired"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "{name} certificate {wrong} by this computer's clock (check that the clock is right)"
+    ))
+}
+
 /// Verified AMD chain facts for an SEV-SNP report.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ChainVerified {
@@ -550,11 +600,13 @@ fn finish_vcek_match(
 }
 
 /// Verifies the ARK -> ASK -> VCEK certificate chain, report ECDSA-P384-SHA384 signature over
-/// `raw[..0x2a0]`, VCEK `hwID`, CPUID product cross-check, and VCEK TCB extensions.
+/// `raw[..0x2a0]`, VCEK `hwID`, CPUID product cross-check, and VCEK TCB extensions, with each
+/// certificate in its validity period at `time`.
 pub(crate) fn verify_chain(
     p: &ParsedReport,
     certs: &CertInputs,
     roots: &TrustRoots,
+    time: ChainTime,
 ) -> Result<ChainVerified, String> {
     if p.mask_chip_key {
         return Err("MASK_CHIP_KEY is set: the report is unsigned".to_owned());
@@ -593,7 +645,9 @@ pub(crate) fn verify_chain(
     let mut reasons: BTreeSet<String> = BTreeSet::new();
     for root in candidates {
         let ark = parse_x509(&root.ark_der).map_err(|e| format!("pinned ARK: {e}"))?;
-        if let Err(e) = verify_rsa_cert_link(&ark, &ark, "ARK self-signature") {
+        if let Err(e) = verify_rsa_cert_link(&ark, &ark, "ARK self-signature")
+            .and_then(|()| check_validity(&ark, time, "the ARK"))
+        {
             reasons.insert(e);
             continue;
         }
@@ -607,11 +661,13 @@ pub(crate) fn verify_chain(
                 reasons.insert("ASK is not a valid DER certificate".to_owned());
                 continue;
             };
-            if ask.has_unknown_critical_ext || ask.not_before_unix > ask.not_after_unix {
-                reasons.insert("ASK fails X.509 critical-extension or validity bounds".to_owned());
+            if !ask.is_ca || ask.has_unknown_critical_ext {
+                reasons.insert("ASK fails X.509 CA or critical-extension bounds".to_owned());
                 continue;
             }
-            if let Err(e) = verify_rsa_cert_link(&ark, &ask, "ARK->ASK") {
+            if let Err(e) = verify_rsa_cert_link(&ark, &ask, "ARK->ASK")
+                .and_then(|()| check_validity(&ask, time, "the ASK"))
+            {
                 reasons.insert(e);
                 continue;
             }
@@ -620,16 +676,12 @@ pub(crate) fn verify_chain(
                     reasons.insert("VCEK is not a valid DER certificate".to_owned());
                     continue;
                 };
-                if vcek.is_ca
-                    || vcek.has_unknown_critical_ext
-                    || vcek.not_before_unix > vcek.not_after_unix
-                {
-                    reasons.insert(
-                        "VCEK fails X.509 leaf, critical-extension, or validity bounds".to_owned(),
-                    );
+                if vcek.is_ca || vcek.has_unknown_critical_ext {
+                    reasons.insert("VCEK fails X.509 leaf or critical-extension bounds".to_owned());
                     continue;
                 }
                 if let Err(e) = verify_rsa_cert_link(&ask, &vcek, "ASK->VCEK")
+                    .and_then(|()| check_validity(&vcek, time, "the VCEK"))
                     .and_then(|()| verify_vcek_report_sig(&vcek, &p.raw))
                 {
                     reasons.insert(e);
@@ -705,13 +757,13 @@ pub fn kds_vcek_candidates(base_url: &str, p: &ParsedReport) -> Vec<VcekCandidat
     out
 }
 
-/// Checks whether a candidate `vcek_der` validates `p` under `product`'s root.
+/// Checks whether a candidate `vcek_der` validates `p` under `product`'s root at `time`.
 pub fn vcek_validates(
     p: &ParsedReport,
     product: Product,
     vcek_der: &[u8],
     certs: (&Option<Vec<u8>>, &Option<Vec<u8>>),
-    roots: &TrustRoots,
+    (roots, time): (&TrustRoots, ChainTime),
 ) -> bool {
     let only = TrustRoots {
         roots: roots
@@ -727,7 +779,7 @@ pub fn vcek_validates(
         ark_der: certs.1.clone(),
         fetched_vceks: vec![vcek_der.to_vec()],
     };
-    verify_chain(p, &inputs, &only).is_ok()
+    verify_chain(p, &inputs, &only, time).is_ok()
 }
 
 #[cfg(test)]
@@ -742,6 +794,15 @@ pub(crate) mod tests {
 
     const TEST_ARK_DER: &[u8] = include_bytes!("certs/test_ark_rsa.der");
     const TEST_ASK_DER: &[u8] = include_bytes!("certs/test_ask_rsa.der");
+
+    /// 2025-06-15, in the validity period of every certificate here.
+    const NOW: ChainTime = ChainTime::Live {
+        now_unix: 1_750_000_000,
+    };
+    /// `notBefore` and `notAfter` of a certificate valid in every test.
+    pub(crate) const VALID: (&[u8], &[u8]) = (b"240101000000Z", b"491231235959Z");
+    /// `notBefore` and `notAfter` of a certificate that has expired.
+    pub(crate) const PAST: (&[u8], &[u8]) = (b"200101000000Z", b"210101000000Z");
 
     fn rsa_pss_alg_tlv() -> Vec<u8> {
         let sha384_alg = encode_tlv(
@@ -799,19 +860,15 @@ pub(crate) mod tests {
 
     fn sign_x509_rsa(
         issuer_key: &RsaKeyPair,
-        issuer_cn: &[u8],
-        subject_cn: &[u8],
+        (issuer_cn, subject_cn): (&[u8], &[u8]),
         spki: &[u8],
         exts: &[u8],
+        (not_before, not_after): (&[u8], &[u8]),
     ) -> Vec<u8> {
         let sig_alg = rsa_pss_alg_tlv();
         let validity = encode_tlv(
             0x30,
-            &[
-                encode_tlv(0x17, b"240101000000Z"),
-                encode_tlv(0x17, b"491231235959Z"),
-            ]
-            .concat(),
+            &[encode_tlv(0x17, not_before), encode_tlv(0x17, not_after)].concat(),
         );
         let mut tbs_items = vec![
             encode_tlv(0xa0, &encode_tlv(0x02, &[0x02])),
@@ -852,6 +909,17 @@ pub(crate) mod tests {
         encode_tlv(0x30, &[alg, encode_tlv(0x03, &bits)].concat())
     }
 
+    /// The critical basicConstraints extension of a CA.
+    fn ca_ext() -> Vec<u8> {
+        let ca = encode_tlv(0x30, &encode_tlv(0x01, &[0xff]));
+        let parts = [
+            encode_tlv(0x06, &[0x55, 0x1d, 0x13]),
+            encode_tlv(0x01, &[0xff]),
+            encode_tlv(0x04, &ca),
+        ];
+        encode_tlv(0x30, &parts.concat())
+    }
+
     fn vcek_ext(arc: &[u8], val: &[u8]) -> Vec<u8> {
         let mut oid = AMD_OID_PREFIX.to_vec();
         oid.extend_from_slice(arc);
@@ -882,6 +950,14 @@ pub(crate) mod tests {
 
     impl SyntheticAmd {
         pub(crate) fn new(product: Product) -> Self {
+            Self::valid_in(product, [VALID; 3])
+        }
+
+        /// A chain whose ARK, ASK, and VCEK have these `notBefore` and `notAfter` `UTCTime`s.
+        pub(crate) fn valid_in(
+            product: Product,
+            [ark_validity, ask_validity, vcek_validity]: [(&[u8], &[u8]); 3],
+        ) -> Self {
             let rng = SystemRandom::new();
             let ark_key = RsaKeyPair::from_der(TEST_ARK_DER).unwrap();
             let ask_key = RsaKeyPair::from_der(TEST_ASK_DER).unwrap();
@@ -891,10 +967,12 @@ pub(crate) mod tests {
                 EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref(), &rng)
                     .unwrap();
 
-            let ark_der =
-                sign_x509_rsa(&ark_key, b"TEST-ARK", b"TEST-ARK", &rsa_spki(&ark_key), &[]);
-            let ask_der =
-                sign_x509_rsa(&ark_key, b"TEST-ARK", b"TEST-ASK", &rsa_spki(&ask_key), &[]);
+            let ca_signed = |subject: &[u8], key: &RsaKeyPair, validity| {
+                let (spki, exts) = (rsa_spki(key), ca_ext());
+                sign_x509_rsa(&ark_key, (b"TEST-ARK", subject), &spki, &exts, validity)
+            };
+            let ark_der = ca_signed(b"TEST-ARK", &ark_key, ark_validity);
+            let ask_der = ca_signed(b"TEST-ASK", &ask_key, ask_validity);
 
             let tcb = builtin_floor(product);
             let mut chip_id = [0_u8; 64];
@@ -924,10 +1002,10 @@ pub(crate) mod tests {
             let vcek_spki = encode_tlv(0x30, &[p384_alg, encode_tlv(0x03, &vcek_bits)].concat());
             let vcek_der = sign_x509_rsa(
                 &ask_key,
-                b"TEST-ASK",
-                b"TEST-VCEK",
+                (b"TEST-ASK", b"TEST-VCEK"),
                 &vcek_spki,
                 &exts.concat(),
+                vcek_validity,
             );
 
             let roots = TrustRoots::custom(vec![AmdRoot {
@@ -1036,6 +1114,7 @@ pub(crate) mod tests {
                     fetched_vceks: Vec::new(),
                 },
                 &chain.roots,
+                NOW,
             )
             .unwrap();
             assert_eq!(verified.product, prod);
@@ -1045,7 +1124,7 @@ pub(crate) mod tests {
                 prod,
                 &chain.vcek_der,
                 (&None, &None),
-                &chain.roots
+                (&chain.roots, NOW)
             ));
             let urls = kds_vcek_candidates("https://kdsintf.amd.com/", &parsed);
             assert_eq!(urls.len(), 1);
@@ -1062,6 +1141,77 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
+    }
+
+    /// Whether `chain` verifies a report it signed, at `time`.
+    fn chain_at(chain: &SyntheticAmd, time: ChainTime) -> Result<ChainVerified, String> {
+        let report = chain.sign_report([0xaa; 48], [0xbb; 64], 0x3_0000, 0);
+        let certs = CertInputs {
+            vcek_der: Some(chain.vcek_der.clone()),
+            ..CertInputs::default()
+        };
+        verify_chain(&parse_report(&report).unwrap(), &certs, &chain.roots, time)
+    }
+
+    #[test]
+    fn pinned_amd_certificates_are_valid_now_and_the_asks_are_cas() {
+        let now = ChainTime::live_now().unwrap();
+        for root in TrustRoots::amd_builtin().roots() {
+            let ark = parse_x509(&root.ark_der).unwrap();
+            let ask = parse_x509(&root.ask_der).unwrap();
+            check_validity(&ark, now, "the ARK").unwrap();
+            check_validity(&ask, now, "the ASK").unwrap();
+            assert!(ask.is_ca && !ask.has_unknown_critical_ext);
+        }
+    }
+
+    #[test]
+    fn a_live_chain_must_be_in_its_validity_period_and_a_recorded_one_need_not() {
+        let future: (&[u8], &[u8]) = (b"300101000000Z", b"491231235959Z");
+        for (validity, names) in [
+            ([PAST, VALID, VALID], "the ARK"),
+            ([VALID, PAST, VALID], "the ASK"),
+            ([VALID, VALID, PAST], "the VCEK"),
+            ([VALID, VALID, future], "the VCEK"),
+        ] {
+            let chain = SyntheticAmd::valid_in(Product::Genoa, validity);
+            let refused = chain_at(&chain, NOW).unwrap_err();
+            assert!(refused.contains(names), "{refused}");
+            chain_at(&chain, ChainTime::Recorded).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_live_chain_allows_one_day_of_clock_skew() {
+        // 2025-01-01 and 2025-02-01, 00:00:00 UTC.
+        let (from, to) = (1_735_689_600, 1_738_368_000);
+        let january: (&[u8], &[u8]) = (b"250101000000Z", b"250201000000Z");
+        let chain = SyntheticAmd::valid_in(Product::Genoa, [VALID, VALID, january]);
+        for (now, accepted) in [
+            (from - CERT_CLOCK_SKEW_S - 1, false),
+            (from - CERT_CLOCK_SKEW_S, true),
+            (to + CERT_CLOCK_SKEW_S, true),
+            (to + CERT_CLOCK_SKEW_S + 1, false),
+        ] {
+            let now_unix = u64::try_from(now).unwrap();
+            let verdict = chain_at(&chain, ChainTime::Live { now_unix });
+            assert_eq!(verdict.is_ok(), accepted, "at {now}: {verdict:?}");
+        }
+    }
+
+    #[test]
+    fn an_ask_that_is_not_a_ca_is_refused() {
+        let mut chain = SyntheticAmd::new(Product::Genoa);
+        let ark_key = RsaKeyPair::from_der(TEST_ARK_DER).unwrap();
+        let ask_key = RsaKeyPair::from_der(TEST_ASK_DER).unwrap();
+        let spki = rsa_spki(&ask_key);
+        chain.roots = TrustRoots::custom(vec![AmdRoot {
+            product: Product::Genoa,
+            ark_der: chain.ark_der.clone(),
+            ask_der: sign_x509_rsa(&ark_key, (b"TEST-ARK", b"TEST-ASK"), &spki, &[], VALID),
+        }]);
+        let refused = chain_at(&chain, NOW).unwrap_err();
+        assert!(refused.contains("ASK fails X.509 CA"), "{refused}");
     }
 
     #[test]
@@ -1093,7 +1243,8 @@ pub(crate) mod tests {
             verify_chain(
                 &parse_report(&mask_key).unwrap(),
                 &CertInputs::default(),
-                &genoa.roots
+                &genoa.roots,
+                NOW
             )
             .is_err()
         );
@@ -1103,7 +1254,8 @@ pub(crate) mod tests {
             verify_chain(
                 &parse_report(&vlek).unwrap(),
                 &CertInputs::default(),
-                &genoa.roots
+                &genoa.roots,
+                NOW
             )
             .is_err()
         );
@@ -1113,7 +1265,8 @@ pub(crate) mod tests {
             verify_chain(
                 &parse_report(&unk_key).unwrap(),
                 &CertInputs::default(),
-                &genoa.roots
+                &genoa.roots,
+                NOW
             )
             .is_err()
         );
@@ -1123,13 +1276,14 @@ pub(crate) mod tests {
             verify_chain(
                 &parse_report(&bad_algo).unwrap(),
                 &CertInputs::default(),
-                &genoa.roots
+                &genoa.roots,
+                NOW
             )
             .is_err()
         );
 
         let parsed_good = parse_report(&good).unwrap();
-        assert!(verify_chain(&parsed_good, &CertInputs::default(), &genoa.roots).is_err());
+        assert!(verify_chain(&parsed_good, &CertInputs::default(), &genoa.roots, NOW).is_err());
         assert!(
             verify_chain(
                 &parsed_good,
@@ -1137,7 +1291,8 @@ pub(crate) mod tests {
                     ark_der: Some(vec![1, 2, 3]),
                     ..CertInputs::default()
                 },
-                &genoa.roots
+                &genoa.roots,
+                NOW
             )
             .is_err()
         );
@@ -1152,7 +1307,8 @@ pub(crate) mod tests {
                     vcek_der: Some(genoa.vcek_der),
                     ..CertInputs::default()
                 },
-                &genoa.roots
+                &genoa.roots,
+                NOW
             )
             .is_err()
         );
@@ -1264,10 +1420,10 @@ pub(crate) mod tests {
         let mk_vcek = |exts: Vec<Vec<u8>>| {
             sign_x509_rsa(
                 &ask_key,
-                b"TEST-ASK",
-                b"TEST-VCEK",
+                (b"TEST-ASK", b"TEST-VCEK"),
                 &vcek_spki,
                 &exts.concat(),
+                VALID,
             )
         };
         let non_amd_ext = encode_tlv(
@@ -1386,7 +1542,7 @@ pub(crate) mod tests {
             ..CertInputs::default()
         };
         assert_eq!(
-            verify_chain(&p_genoa, &inputs_vcek, &TrustRoots::custom(vec![])).unwrap_err(),
+            verify_chain(&p_genoa, &inputs_vcek, &TrustRoots::custom(vec![]), NOW).unwrap_err(),
             "no chain verified"
         );
         let bad_ark_root = TrustRoots::custom(vec![AmdRoot {
@@ -1394,7 +1550,7 @@ pub(crate) mod tests {
             ark_der: b"bad".to_vec(),
             ask_der: genoa.ask_der.clone(),
         }]);
-        assert!(verify_chain(&p_genoa, &inputs_vcek, &bad_ark_root).is_err());
+        assert!(verify_chain(&p_genoa, &inputs_vcek, &bad_ark_root, NOW).is_err());
 
         let mut bad_self_ark = genoa.ark_der.clone();
         let ark_last = bad_self_ark.len() - 1;
@@ -1404,7 +1560,7 @@ pub(crate) mod tests {
             ark_der: bad_self_ark,
             ask_der: genoa.ask_der.clone(),
         }]);
-        assert!(verify_chain(&p_genoa, &inputs_vcek, &bad_self_roots).is_err());
+        assert!(verify_chain(&p_genoa, &inputs_vcek, &bad_self_roots, NOW).is_err());
 
         let ark_key = RsaKeyPair::from_der(TEST_ARK_DER).unwrap();
         let crit_ext = encode_tlv(
@@ -1418,10 +1574,10 @@ pub(crate) mod tests {
         );
         let crit_ask = sign_x509_rsa(
             &ark_key,
-            b"TEST-ARK",
-            b"TEST-ASK",
+            (b"TEST-ARK", b"TEST-ASK"),
             &rsa_spki(&ask_key),
-            &crit_ext,
+            &[ca_ext(), crit_ext].concat(),
+            VALID,
         );
         let wrong_hwid_vcek = mk_vcek(vec![
             vcek_ext(&[0x03, 1], &spl_der_int(1)),
@@ -1445,6 +1601,7 @@ pub(crate) mod tests {
                     fetched_vceks: vec![genoa.ark_der.clone(), wrong_hwid_vcek.clone()],
                 },
                 &bad_ask_roots,
+                NOW
             )
             .is_err()
         );
@@ -1453,7 +1610,7 @@ pub(crate) mod tests {
             ark_der: genoa.ark_der.clone(),
             ask_der: crit_ask,
         }]);
-        assert!(verify_chain(&p_genoa, &inputs_vcek, &crit_ask_roots).is_err());
+        assert!(verify_chain(&p_genoa, &inputs_vcek, &crit_ask_roots, NOW).is_err());
         assert!(
             verify_chain(
                 &p_genoa,
@@ -1467,6 +1624,7 @@ pub(crate) mod tests {
                     ],
                 },
                 &genoa.roots,
+                NOW
             )
             .is_err()
         );
