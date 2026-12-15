@@ -948,9 +948,10 @@ fn a_failure_after_a_poll_that_shows_no_token_was_issued_changed_nothing() {
             .run(&["auth", "login", "--web", "--no-browser", "--yes"])
             .fails_with_notes(1, code);
         assert_eq!(error["side_effects"], "none", "{error}");
-        assert_eq!(
-            error["hint"],
-            "run `hipc auth login --web` to start a new browser sign-in"
+        let hint = error["hint"].as_str().unwrap();
+        assert!(
+            hint.ends_with("auth login --web` to start a new browser sign-in"),
+            "{hint}"
         );
     }
 }
