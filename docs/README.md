@@ -13,4 +13,4 @@ Each layer is short and points to the next. A person starts at the README; an ag
 | [SECURITY.md](../SECURITY.md) | How to report a security problem, and what `hippius` promises about the token | reference |
 | [CHANGELOG.md](../CHANGELOG.md) | What changed in each version | reference |
 
-The same material for the whole Hippius platform, with the console, the apps, and the products, is at https://docs.hippius.com, which has no CLI section for `hippius` yet; this directory is the CLI's documentation until it does. https://docs.hippius.com/llms.txt is the index written for agents.
+The same material for the whole Hippius platform, with the console, the apps, and the products, is at https://docs.hippius.com. https://docs.hippius.com/llms.txt is the index written for agents.

@@ -1,14 +1,18 @@
 # Changelog
 
-All notable changes to `hipc`, named `hip` up to 0.14.0, are listed here. The format
-follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version follows
-[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+All notable changes to `hippius`, named `hipc` up to 0.28.0 and `hip` up to 0.14.0, are listed
+here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the version
+follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
 ### Added
 
-- Daily per-bucket S3 storage usage and cost (`hipc s3 buckets usage [--from <DAY>] [--to <DAY>] [--bucket <BUCKET> | --bucket-id <UUID>] [--limit <1..=1000>] [--page-token <TOKEN> | --all]` and `hippius_s3_buckets` MCP action `"usage"`), reading `GET /api/objectstore/buckets/usage/` with account (`X-Hippius-Account`) and project (`X-Hippius-Project`) scoping, frozen daily metrics on closed UTC days (`final: true`, deleted buckets included), live usage on the current UTC day (`final: false`), and `--dry-run` preview support.
+- Daily per-bucket S3 storage usage and cost (`hippius s3 buckets usage [--from <DAY>] [--to <DAY>] [--bucket <BUCKET> | --bucket-id <UUID>] [--limit <1..=1000>] [--page-token <TOKEN> | --all]` and `hippius_s3_buckets` MCP action `"usage"`), reading `GET /api/objectstore/buckets/usage/` with account (`X-Hippius-Account`) and project (`X-Hippius-Project`) scoping, frozen daily metrics on closed UTC days (`final: true`, deleted buckets included), live usage on the current UTC day (`final: false`), and `--dry-run` preview support.
+
+### Changed
+
+- **Breaking:** the command, and the binary in every release, is now `hippius`, renamed from `hipc`.
 
 ## [0.28.0] - 2026-12-15
 

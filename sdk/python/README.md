@@ -1,10 +1,10 @@
 # hippius-sandbox (Official Python SDK)
 
-Typed, zero-dependency Python client for Hippius Confidential Sandboxes, wrapping the `hipc` binary so every command, background job, file transfer, and execution receipt automatically verifies the sandbox's AMD SEV-SNP hardware attestation chain (`ARK -> ASK -> VCEK -> report`) and communicates end-to-end encrypted over pinned TLS 1.3 Ed25519 RA-TLS mTLS.
+Typed, zero-dependency Python client for Hippius Confidential Sandboxes, wrapping the `hippius` binary so every command, background job, file transfer, and execution receipt automatically verifies the sandbox's AMD SEV-SNP hardware attestation chain (`ARK -> ASK -> VCEK -> report`) and communicates end-to-end encrypted over pinned TLS 1.3 Ed25519 RA-TLS mTLS.
 
 ## Prerequisites
 
-Install the `hipc` CLI binary (`0.28.0` or newer) from PyPI, Homebrew, or the signed installer:
+Install the `hippius` CLI binary, from the first release after `0.28.0` on (`0.28.0` and earlier installed `hipc`), from PyPI, Homebrew, or the signed installer:
 
 ```sh
 pip install --upgrade hippius
@@ -15,8 +15,6 @@ brew trust thenervelab/tap && brew install thenervelab/tap/hipc
 # or with the signed release installer:
 curl -q --proto '=https' --tlsv1.2 -fsSL https://github.com/thenervelab/hippius-cli/releases/latest/download/install.sh | sh
 ```
-
-> **Warning:** Do **not** run `pip install hipc` — `hipc` on PyPI is an unrelated third-party package, not Hippius.
 
 ## Install
 

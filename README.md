@@ -8,7 +8,7 @@ At a terminal it talks to a person. On a pipe it talks to a program: output is J
 
 macOS (Apple silicon and Intel) and Linux (x86_64 and aarch64).
 
-If Homebrew has the IPFS-era `hipc` 0.0.x (`brew list --versions hipc` shows it), run `brew uninstall hipc` first, so the old one does not come first on `PATH`, or move it onto this one with Homebrew as below.
+The retired IPFS SDK (`hippius` 0.2.x on PyPI) also installed a command named `hippius`. `pip show hippius` shows its version: upgrade it as below or run `pip uninstall hippius`, so the old one does not come first on `PATH`.
 
 ```sh
 # into ~/.local/bin, no root, verifies the release's cosign signature when cosign >= 3.0 is on
@@ -24,14 +24,14 @@ brew trust thenervelab/tap
 brew install thenervelab/tap/hipc
 ```
 
-- Homebrew: version 6.0.0 and later load a formula from a third-party tap only once the tap or the formula is trusted. Installing by the full name trusts that formula, but a command that names it by its short name, such as `brew upgrade hipc`, is refused until then, so the `brew trust` line trusts the whole tap. Homebrew before 6.0.0 does not need it, and one before 5.1.15 answers it with `Unknown command: brew trust`, which is harmless: the install line still runs. Each release updates the formula, and `brew upgrade hipc` installs it. The tap's `hipc` was the IPFS-era tool of that name, version 0.0.x. On a machine that has it, `brew trust thenervelab/tap` and then `brew upgrade hipc` move it onto this one.
-- Python SDK (`hippius-sandbox`, wraps `hipc`): `pip install "git+https://github.com/thenervelab/hippius-cli.git#subdirectory=sdk/python"`.
-- PyPI (`hippius`, native binary wheels for macOS Apple silicon/Intel and static Linux x86_64/aarch64): `pip install --upgrade hippius`, `uv tool install hippius`, or `pipx install hippius` (installs the `hipc` command, superseding the retired 0.2.x IPFS Python SDK). **Do not run** `pip install hipc`: `hipc` on PyPI is an unrelated third-party package, not Hippius.
+- Homebrew: version 6.0.0 and later load a formula from a third-party tap only once the tap or the formula is trusted. Installing by the full name trusts that formula, but a command that names it by its short name, such as `brew upgrade hipc`, is refused until then, so the `brew trust` line trusts the whole tap. Homebrew before 6.0.0 does not need it, and one before 5.1.15 answers it with `Unknown command: brew trust`, which is harmless: the install line still runs. Each release updates the formula, and `brew upgrade hipc` installs it.
+- Python SDK (`hippius-sandbox`, wraps `hippius`): `pip install "git+https://github.com/thenervelab/hippius-cli.git#subdirectory=sdk/python"`.
+- PyPI (`hippius`, native binary wheels for macOS Apple silicon/Intel and static Linux x86_64/aarch64): `pip install --upgrade hippius`, `uv tool install hippius`, or `pipx install hippius`. It installs the `hippius` command and replaces the retired 0.2.x IPFS SDK.
 
 Then check it:
 
 ```sh
-hipc version
+hippius version
 ```
 
 ## Log in
@@ -64,6 +64,14 @@ hippius s3 buckets create photos --dry-run
 ## For agents
 
 Point the agent at [docs/agents.md](docs/agents.md), about 2,000 tokens. From there it finds a command with `hippius --help` and `hippius schema s3 buckets`, previews a write with `--dry-run`, and asks the user before it adds `--yes`. Output is JSON on a pipe, and a failure is one JSON object on stderr with a `code` and a `hint`.
+
+An agent that can run shell commands should use the CLI: it reads only the help it needs. An agent without a shell, such as a desktop chat client, uses the same binary as an MCP server over stdio:
+
+```json
+{"mcpServers": {"hippius": {"command": "hippius", "args": ["mcp"]}}}
+```
+
+Run `hippius auth login --scopes billing,compute,dns,read,registry,storage,sandbox,account` in your own terminal first; `sandbox` and `account` are not in the default scopes. `hippius mcp --read-only` allows only reads and dry runs. Never paste a token or key into a chat.
 
 ## Read more
 
