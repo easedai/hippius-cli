@@ -19,7 +19,7 @@
 use std::io::{self, Read};
 use std::os::fd::{AsFd as _, BorrowedFd};
 
-use rustix::process::getpgrp;
+use rustix::process::{Pid, getpgrp};
 use rustix::termios::{
     InputModes, LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios, tcflush,
     tcgetattr, tcgetpgrp, tcsetattr,
@@ -92,7 +92,12 @@ impl Drop for DiscardTyped {
 /// after `bg`: a flush from there would stop it (`SIGTTOU`). A terminal that is not this
 /// process's controlling one answers with an error, and stops nothing.
 fn in_background(fd: BorrowedFd<'_>) -> bool {
-    tcgetpgrp(fd).is_ok_and(|foreground| foreground != getpgrp())
+    behind(tcgetpgrp(fd).ok(), getpgrp())
+}
+
+/// Whether the terminal's foreground group, if it has one, is not `own`.
+fn behind(foreground: Option<Pid>, own: Pid) -> bool {
+    matches!(foreground, Some(group) if group != own)
 }
 
 /// A descriptor read with `read(2)` and no buffer, so no copy of what it reads is kept
@@ -186,6 +191,15 @@ mod tests {
 
     /// Dropping it where stdin is no terminal (as under a test run) flushes nothing and fails
     /// nothing.
+    #[test]
+    fn a_process_is_behind_only_when_another_group_has_the_terminal() {
+        let own = getpgrp();
+        let other = Pid::from_raw(own.as_raw_nonzero().get() + 1).expect("a process group id");
+        assert!(behind(Some(other), own));
+        assert!(!behind(Some(own), own));
+        assert!(!behind(None, own));
+    }
+
     #[test]
     fn discarding_typed_input_where_stdin_is_no_terminal_is_harmless() {
         drop(DiscardTyped);

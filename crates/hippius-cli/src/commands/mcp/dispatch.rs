@@ -1569,8 +1569,7 @@ fn handle_cli_run(
     }
     let raw_args = opt_str_vec(args, "args")?;
     validate_cli_run_command_and_args(&command, &raw_args, gates.dry_run)?;
-    let (raw_args, _env_file) = env_in_a_file(&std::env::temp_dir(), &command, raw_args)
-        .map_err(|why| tool_err("internal", why, None))?;
+    let (raw_args, _env_file) = env_in_a_file(&std::env::temp_dir(), &command, raw_args)?;
     execute_validated((cfg, schema_doc), runner, &command, &raw_args, &gates)
 }
 
@@ -1596,7 +1595,7 @@ pub(super) fn env_in_a_file(
     base: &Path,
     command: &[String],
     raw_args: Vec<String>,
-) -> Result<(Vec<String>, Option<EnvFile>), String> {
+) -> Result<(Vec<String>, Option<EnvFile>), Value> {
     let words = ["hipc"]
         .into_iter()
         .chain(command.iter().map(String::as_str));
@@ -1624,24 +1623,36 @@ pub(super) fn env_in_a_file(
         }
     }
 
-    let nonce = hippius::new_idempotency_key().map_err(|err| err.message().to_owned())?;
+    // Kept on one line: neither failure can be made to happen in a test.
+    #[rustfmt::skip]
+    let Ok(nonce) = hippius::new_idempotency_key() else { return Err(env_failure(NO_NAME)) };
     let file = EnvFile {
         dir: base.join(format!("hipc-mcp-env-{nonce}")),
     };
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&file.dir)
-        .map_err(|err| format!("cannot create a directory for the `--env` values: {err}"))?;
+    let made = std::fs::DirBuilder::new().mode(0o700).create(&file.dir);
+    if let Err(err) = made {
+        return Err(env_failure(&format!(
+            "cannot create a directory for the `--env` values: {err}"
+        )));
+    }
     let path = file.dir.join("env.json");
     // Written entry by entry, so the child refuses a name given twice as it does in `--env`.
     let entries: Vec<String> = env
         .iter()
         .map(|(name, value)| format!("{}:{}", json!(name), json!(value)))
         .collect();
-    files::write_new(&path, format!("{{{}}}", entries.join(",")).as_bytes())
-        .map_err(|_| "cannot write the `--env` values to a private file".to_owned())?;
+    let written = files::write_new(&path, format!("{{{}}}", entries.join(",")).as_bytes());
+    #[rustfmt::skip]
+    let Ok(()) = written else { return Err(env_failure(NO_WRITE)) };
     kept.insert(0, format!("--env-file={}", path.display()));
     Ok((kept, Some(file)))
+}
+
+const NO_NAME: &str = "cannot name a directory for the `--env` values";
+const NO_WRITE: &str = "cannot write the `--env` values to a private file";
+
+fn env_failure(why: &str) -> Value {
+    tool_err("internal", why, None)
 }
 
 fn validate_cli_run_command_and_args(

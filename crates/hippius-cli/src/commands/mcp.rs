@@ -517,7 +517,10 @@ mod tests {
         }
         let args = words(&["sbx_1", "--env", "A=1", "--", "env"]);
         let error = dispatch::env_in_a_file(base, &exec, args).unwrap_err();
-        assert!(error.contains("cannot create a directory"), "{error}");
+        assert!(
+            error.to_string().contains("cannot create a directory"),
+            "{error}"
+        );
     }
 
     struct BrokenPipeWriter;

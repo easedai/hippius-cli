@@ -786,6 +786,35 @@ fn commands_refuse_a_bad_verity_roots_variable_and_another_sandboxs_document() {
         }
         assert!(other_srv.requests().iter().all(|r| r.method == "GET"));
     }
+
+    // The answer to the resume of a paused sandbox is held to the same rule: nothing is read from
+    // another sandbox's document, and no export is begun.
+    let resume_srv = Server::start(vec![
+        route_of(
+            &sandboxes::SANDBOX,
+            [&SBX],
+            Reply::json(200, &sandbox_json(SBX, "paused", &pk_hex, true, "")),
+        ),
+        route_of(
+            &sandboxes::SANDBOX_START,
+            [&SBX],
+            Reply::json(200, &sandbox_json("sbx_other", "ready", &pk_hex, true, "")),
+        ),
+    ]);
+    // The start was a write, so the answer is printed as it came, and the error is on stderr.
+    let run = Hipc::against(&home, &resume_srv).run(&[
+        "sandbox",
+        "convert-to-vm",
+        SBX,
+        "--owner-key-file",
+        key_path.to_str().unwrap(),
+        "--ssh-key-id",
+        "1",
+        "--yes",
+    ]);
+    assert_eq!(run.code(), Some(1));
+    assert!(run.stderr().contains("`sbx_other`"), "{}", run.stderr());
+    assert_eq!(resume_srv.requests().len(), 2);
     assert!(empty_srv.requests().is_empty());
 }
 
