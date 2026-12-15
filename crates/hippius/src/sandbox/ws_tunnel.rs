@@ -419,7 +419,9 @@ impl WsByteStream {
                     Failure::Unavailable,
                     "sandbox tunnel closed before sending `ready`",
                 )
-                .with_hint("run `hipc sandbox list` to check the sandbox's status, then retry"));
+                .with_hint(
+                    "run `hippius sandbox list` to check the sandbox's status, then retry",
+                ));
             };
             match opcode {
                 OPCODE_TEXT => {
@@ -456,7 +458,7 @@ impl WsByteStream {
                         "sandbox tunnel closed before becoming `ready`",
                     )
                     .with_hint(
-                        "run `hipc sandbox list` to check the sandbox's status, then retry",
+                        "run `hippius sandbox list` to check the sandbox's status, then retry",
                     ));
                 }
                 other => {
@@ -637,7 +639,7 @@ impl WsByteStream {
 
     /// Pumps bidirectional raw bytes between `stdin` / `stdout` and this WebSocket binary stream
     /// until either the remote endpoint closes the WebSocket or `stdin` reaches EOF and trailing
-    /// server frames drain (`hipc compute vms ssh-proxy`).
+    /// server frames drain (`hippius compute vms ssh-proxy`).
     ///
     /// # Errors
     ///
@@ -879,7 +881,7 @@ fn map_terminal_control_error(code: Option<&str>, message: Option<&str>) -> Erro
         Failure::Unavailable,
         format!("the VM SSH tunnel failed: {detail}"),
     )
-    .with_hint("run `hipc compute vms list` to verify the VM is `running`, then retry")
+    .with_hint("run `hippius compute vms list` to verify the VM is `running`, then retry")
 }
 
 fn map_ws_close_code(code: u16) -> Option<Error> {
@@ -887,7 +889,7 @@ fn map_ws_close_code(code: u16) -> Option<Error> {
         4001 => (
             Failure::Auth,
             "the single-use SSH tunnel ticket was rejected or expired (`4001`)",
-            "run `hipc compute vms ssh` again to mint a fresh single-use ticket",
+            "run `hippius compute vms ssh` again to mint a fresh single-use ticket",
         ),
         4003 => (
             Failure::Permission,
@@ -897,22 +899,22 @@ fn map_ws_close_code(code: u16) -> Option<Error> {
         4004 => (
             Failure::NotFound,
             "the VM was not found on the SSH tunnel (`4004`)",
-            "run `hipc compute vms list` to see the account's VMs",
+            "run `hippius compute vms list` to see the account's VMs",
         ),
         4408 => (
             Failure::Timeout,
             "the SSH tunnel closed after prolonged inactivity (`4408`)",
-            "run `hipc compute vms ssh` again to open a new session",
+            "run `hippius compute vms ssh` again to open a new session",
         ),
         4409 => (
             Failure::Conflict,
             "the VM is not running or its private overlay address is not ready yet (`4409`)",
-            "wait until `hipc compute vms get` shows `running`, then retry",
+            "wait until `hippius compute vms get` shows `running`, then retry",
         ),
         4502 => (
             Failure::Unavailable,
             "the VM SSH gateway is temporarily unavailable (`4502`)",
-            "retry in a few seconds, or check `hipc status`",
+            "retry in a few seconds, or check `hippius status`",
         ),
         _ => return None,
     };
@@ -1490,11 +1492,11 @@ fn map_upgrade_status_error(status: u16) -> Error {
         ),
         403 => (
             Failure::Permission,
-            "check `hipc sandbox get` and verify the token has `sandbox` access",
+            "check `hippius sandbox get` and verify the token has `sandbox` access",
         ),
         404 => (
             Failure::NotFound,
-            "run `hipc sandbox list` to check whether the sandbox still exists",
+            "run `hippius sandbox list` to check whether the sandbox still exists",
         ),
         429 => (
             Failure::RateLimited,
@@ -1502,11 +1504,11 @@ fn map_upgrade_status_error(status: u16) -> Error {
         ),
         400 | 410 | 422 => (
             Failure::Validation,
-            "run `hipc sandbox list` to check whether the sandbox is still `ready`",
+            "run `hippius sandbox list` to check whether the sandbox is still `ready`",
         ),
         _ => (
             Failure::Unavailable,
-            "retry the sandbox command, or check `hipc status` if the tunnel bridge is unavailable",
+            "retry the sandbox command, or check `hippius status` if the tunnel bridge is unavailable",
         ),
     };
     Error::new(
@@ -1523,11 +1525,11 @@ pub fn map_tunnel_error_code(code: &str) -> Error {
     let (failure, hint) = match code {
         "unreachable" => (
             Failure::Unavailable,
-            "run `hipc sandbox list` to verify the sandbox is still `ready`, then retry",
+            "run `hippius sandbox list` to verify the sandbox is still `ready`, then retry",
         ),
         "not-ready" => (
             Failure::Validation,
-            "wait until `hipc sandbox get` reports status `ready`, then retry",
+            "wait until `hippius sandbox get` reports status `ready`, then retry",
         ),
         "too-many" => (
             Failure::RateLimited,
@@ -1551,7 +1553,7 @@ pub fn map_tunnel_error_code(code: &str) -> Error {
         ),
         _ => (
             Failure::Unavailable,
-            "run `hipc sandbox list` to check the sandbox's status, then retry",
+            "run `hippius sandbox list` to check the sandbox's status, then retry",
         ),
     };
     Error::new(

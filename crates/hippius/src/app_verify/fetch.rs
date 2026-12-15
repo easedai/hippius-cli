@@ -336,7 +336,7 @@ mod tests {
         assert!(parse_pin_file("not-hex").is_err());
         assert!(fetch_public_url("file:///etc/passwd", 64, Duration::from_secs(1)).is_err());
 
-        let dir = std::env::temp_dir().join(format!("hipc-fetch-cache-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hippius-fetch-cache-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
         assert_eq!(load_cached_head_state(&dir, "s"), (0, 0));
         store_cached_head_state(&dir, "s", 5, 2);
@@ -406,7 +406,7 @@ mod tests {
         };
         let rollback = |r: Result<(), HeadFloorError>, has: &str| matches!(r, Err(HeadFloorError::Rollback(why)) if why.contains(has));
 
-        let dir = std::env::temp_dir().join(format!("hipc-head-floor-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hippius-head-floor-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
         let check = |seq, ver| check_and_advance_head_floor(&dir, "--cache-dir", "k1", seq, ver);
         check(4, 2).unwrap();

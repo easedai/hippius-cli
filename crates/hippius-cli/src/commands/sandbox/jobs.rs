@@ -1,6 +1,6 @@
-//! `hipc sandbox exec --detach` and `hipc sandbox jobs list|get|logs|kill`: detached background
-//! jobs recorded under `/tmp/.hippius-jobs/<job_id>/` (mode `0700`) inside a verified confidential
-//! sandbox VM over end-to-end TLS 1.3 mTLS.
+//! `hippius sandbox exec --detach` and `hippius sandbox jobs list|get|logs|kill`: detached
+//! background jobs recorded under `/tmp/.hippius-jobs/<job_id>/` (mode `0700`) inside a verified
+//! confidential sandbox VM over end-to-end TLS 1.3 mTLS.
 
 use std::collections::BTreeMap;
 
@@ -437,7 +437,7 @@ fn job_logs(
         return Err(Error::new(
             Failure::Unavailable,
             format!(
-                "cannot read logs of job `{}` in the sandbox `{id}` (use `--tail <LINES>` or `hipc \
+                "cannot read logs of job `{}` in the sandbox `{id}` (use `--tail <LINES>` or `hippius \
                  sandbox cp` for logs over 16 MiB)",
                 args.job_id
             ),
@@ -569,7 +569,7 @@ fn still_running(sandbox_id: &SandboxId, job_id: &SandboxJobId) -> Error {
     )
     .with_side_effects(SideEffects::Partial)
     .with_hint(format!(
-        "run `hipc sandbox jobs get {sandbox_id} {job_id}` to see whether it stopped, then `hipc \
+        "run `hippius sandbox jobs get {sandbox_id} {job_id}` to see whether it stopped, then `hippius \
          sandbox jobs kill` again"
     ))
 }
@@ -593,7 +593,7 @@ fn job_not_found(sandbox_id: &SandboxId, job_id: &SandboxJobId) -> Error {
         ),
     )
     .with_hint(format!(
-        "run `hipc sandbox jobs list {sandbox_id}` to see recorded jobs"
+        "run `hippius sandbox jobs list {sandbox_id}` to see recorded jobs"
     ))
 }
 
@@ -721,7 +721,7 @@ mod tests {
             outlived
                 .hint()
                 .unwrap()
-                .contains("hipc sandbox jobs get sbx_1 job_12345")
+                .contains("hippius sandbox jobs get sbx_1 job_12345")
         );
 
         // A job whose kill outlived SIGKILL still shows `running`, not `killed`.
@@ -813,7 +813,8 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let root = std::env::temp_dir().join(format!("hipc-jobs-{}-{n}", std::process::id()));
+            let root =
+                std::env::temp_dir().join(format!("hippius-jobs-{}-{n}", std::process::id()));
             drop(std::fs::remove_dir_all(&root));
             let launch = |job: &str, argv: &[&str]| {
                 let args: Vec<&str> = [job].into_iter().chain(argv.iter().copied()).collect();

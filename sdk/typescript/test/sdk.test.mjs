@@ -6,13 +6,13 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { HipcError, Sandbox } from "../src/index.js";
+import { HippiusError, Sandbox } from "../src/index.js";
 
 const SDK_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-const FAKE_HIPC = `#!/usr/bin/env node
+const FAKE_HIPPIUS = `#!/usr/bin/env node
 const fs = require("node:fs");
-const logPath = process.env.FAKE_HIPC_LOG;
+const logPath = process.env.FAKE_HIPPIUS_LOG;
 const args = process.argv.slice(2);
 fs.appendFileSync(logPath, JSON.stringify({
   argv: args,
@@ -122,7 +122,7 @@ if (sub === "create") {
   const pos = positionalsAfterDd(tailArgs);
   process.stdout.write(JSON.stringify({ path: pos[1], items: [{ name: "index.mjs", size: 120 }], next_page_token: null }));
 } else if (sub === "rm") {
-  // \`hipc sandbox rm\` deletes, so it refuses without \`--yes\`.
+  // \`hippius sandbox rm\` deletes, so it refuses without \`--yes\`.
   if (!args.includes("--yes")) {
     process.stderr.write(JSON.stringify({ error: { code: "confirmation_required" } }));
     process.exit(2);
@@ -151,7 +151,7 @@ if (sub === "create") {
     files_migrated: !skip,
     archive_sha256: skip ? null : "ab".repeat(32),
     sandbox_deleted: !keep,
-    ssh_command: "hipc compute vms ssh vm-promoted-ts-1",
+    ssh_command: "hippius compute vms ssh vm-promoted-ts-1",
   }));
 } else if (sub === "delete") {
   const pos = positionalsAfterDd(tailArgs);
@@ -180,15 +180,15 @@ if (sub === "create") {
 `;
 
 test("Sandbox TypeScript SDK covers lifecycle, jobs, files, receipts, AsyncDisposable, and token hygiene", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hipc-ts-sdk-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hippius-ts-sdk-"));
   const logPath = path.join(tmpDir, "calls.jsonl");
-  const binPath = path.join(tmpDir, "fake-hipc.js");
-  fs.writeFileSync(binPath, FAKE_HIPC, { mode: 0o700 });
-  process.env.FAKE_HIPC_LOG = logPath;
+  const binPath = path.join(tmpDir, "fake-hippius.js");
+  fs.writeFileSync(binPath, FAKE_HIPPIUS, { mode: 0o700 });
+  process.env.FAKE_HIPPIUS_LOG = logPath;
 
   const secretToken = "hipc_pat_ts_secret_token_value";
   const baseOpts = {
-    hipcBin: binPath,
+    hippiusBin: binPath,
     apiUrl: "https://api.hippius.com",
     token: secretToken,
     project: "proj_0123456789abcdef0123",
@@ -217,7 +217,7 @@ test("Sandbox TypeScript SDK covers lifecycle, jobs, files, receipts, AsyncDispo
     assert.equal(res.stdout, "42\n");
 
     await assert.rejects(() => sbx.exec(["fail-cmd"]), (err) => {
-      assert.ok(err instanceof HipcError);
+      assert.ok(err instanceof HippiusError);
       assert.equal(err.code, "validation");
       assert.deepEqual(err.partialResult, { sandbox_id: "sbx_ts_1", partial: true });
       return true;
@@ -288,7 +288,7 @@ test("Sandbox TypeScript SDK covers lifecycle, jobs, files, receipts, AsyncDispo
     assert.equal(fetched.sandboxId, "sbx_ts_1");
 
     const verdict = await Sandbox.verifyReceipt(path.join(tmpDir, "rcpt.json"), {
-      hipcBin: binPath,
+      hippiusBin: binPath,
       expectedMeasurement: "ab".repeat(48),
       expectedOwnerPk: "ef".repeat(32),
     });
@@ -300,7 +300,7 @@ test("Sandbox TypeScript SDK covers lifecycle, jobs, files, receipts, AsyncDispo
     const directSbx = new Sandbox(
       { sandbox_id: "", id: "sbx_ts_direct", size: "large" },
       {
-        hipcBin: binPath,
+        hippiusBin: binPath,
         profile: "work",
         account: "acct_0123456789abcdef0123",
         ownerKeyFile: path.join(tmpDir, "owner.key"),
@@ -331,15 +331,15 @@ test("Sandbox TypeScript SDK covers lifecycle, jobs, files, receipts, AsyncDispo
 });
 
 test("Sandbox TypeScript SDK prevents CLI flag injection and rejects invalid sandbox_id / job_id", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hipc-ts-flag-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hippius-ts-flag-"));
   const logPath = path.join(tmpDir, "calls.jsonl");
-  const binPath = path.join(tmpDir, "fake-hipc.js");
-  fs.writeFileSync(binPath, FAKE_HIPC, { mode: 0o700 });
-  process.env.FAKE_HIPC_LOG = logPath;
+  const binPath = path.join(tmpDir, "fake-hippius.js");
+  fs.writeFileSync(binPath, FAKE_HIPPIUS, { mode: 0o700 });
+  process.env.FAKE_HIPPIUS_LOG = logPath;
 
   try {
     const opts = {
-      hipcBin: binPath,
+      hippiusBin: binPath,
       direct: true,
       ownerKeyFile: path.join(tmpDir, "owner.key"),
     };
@@ -402,12 +402,12 @@ test("Sandbox TypeScript SDK prevents CLI flag injection and rejects invalid san
 });
 
 test("@hippius/sandbox loads cleanly via node_modules package resolution (symlinked and installed)", () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hipc-ts-nm-"));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hippius-ts-nm-"));
   try {
     const checkScript = [
-      'import { Sandbox, HipcError } from "@hippius/sandbox";',
+      'import { Sandbox, HippiusError } from "@hippius/sandbox";',
       'const sbx = new Sandbox({ sandbox_id: "sbx_pkg_ok" });',
-      'if (sbx.sandboxId !== "sbx_pkg_ok" || typeof HipcError !== "function") process.exit(1);',
+      'if (sbx.sandboxId !== "sbx_pkg_ok" || typeof HippiusError !== "function") process.exit(1);',
       'process.stdout.write("PKG_OK");',
     ].join(" ");
 

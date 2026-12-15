@@ -1,4 +1,4 @@
-//! `hipc sandbox`: launch, inspect, extend, and destroy single-use confidential AMD SEV-SNP
+//! `hippius sandbox`: launch, inspect, extend, and destroy single-use confidential AMD SEV-SNP
 //! sandboxes via the control plane, and execute commands, copy/list/delete files, and deliver
 //! `--env` secrets end-to-end encrypted over TLS 1.3 mTLS after local SEV-SNP attestation
 //! verification (via the zero-install WebSocket L4 byte tunnel by default, or directly over
@@ -41,16 +41,16 @@ use crate::context::{Context, Gate, Write, WritePlan};
 use crate::output;
 
 /// Command that lists the account's sandboxes, named in 404 and poll hints.
-pub(super) const SANDBOX_LIST_COMMAND: &str = "hipc sandbox list";
+pub(super) const SANDBOX_LIST_COMMAND: &str = "hippius sandbox list";
 
 const SANDBOX_ID_STAND_IN: &str = "sbx_000000000000000000000000";
 const SANDBOX_ID_PLACEHOLDER: &str = "<the sandbox_id the launch returns>";
-const OWNER_PK_PLACEHOLDER: &str = "<the public key of the owner key hipc generates>";
+const OWNER_PK_PLACEHOLDER: &str = "<the public key of the owner key hippius generates>";
 
 /// Poll interval while waiting for a newly launched sandbox to reach `ready` (`1.5s`).
 const SANDBOX_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 
-/// Default `--wait-timeout` in seconds for `hipc sandbox create` (`180s`).
+/// Default `--wait-timeout` in seconds for `hippius sandbox create` (`180s`).
 const DEFAULT_WAIT_TIMEOUT_SECS: u64 = 180;
 
 /// Default command timeout in seconds on direct `POST /v1/exec` (`60s`).
@@ -467,8 +467,8 @@ fn carry_netbird_setup(doc: &mut Value, netbird_setup: Option<&Value>) {
 }
 
 /// Prints private-network enrollment guidance to stderr notes when `--request-netbird-setup-key`
-/// or `--direct` was explicitly passed on `hipc sandbox create`. The one-time setup key itself is
-/// printed only in the result's `netbird_setup` block, never on stderr, and never written to a
+/// or `--direct` was explicitly passed on `hippius sandbox create`. The one-time setup key itself
+/// is printed only in the result's `netbird_setup` block, never on stderr, and never written to a
 /// file.
 fn note_private_network_setup(ctx: &Context<'_>, nb: &NetbirdSetupView) {
     if nb.enrolled == Some(true) && nb.setup_key.is_none() && nb.command.is_none() {
@@ -536,13 +536,13 @@ pub(super) fn wait_for_ready(
     };
     let named = format!("the sandbox {}", phrase::quote(&id));
     let hint = match crate::cli::as_argument(&id, SandboxId::parse) {
-        Some(arg) => format!("run `hipc sandbox get {arg}` to see where the sandbox stands"),
+        Some(arg) => format!("run `hippius sandbox get {arg}` to see where the sandbox stands"),
         None => format!("run `{SANDBOX_LIST_COMMAND}` to find the new sandbox"),
     };
     if matches!(sandbox_state(&launched), SandboxTurn::Waiting) {
         if let Err(rule) = SandboxId::parse(&id) {
             return Err(Error::internal(format!(
-                "the launch answer names {named}, which `hipc` cannot poll: {rule}"
+                "the launch answer names {named}, which `hippius` cannot poll: {rule}"
             ))
             .with_hint(hint)
             .after_write(launched));
@@ -792,7 +792,7 @@ fn finish_exec(ctx: &Context<'_>, id: &SandboxId, result: &AgentExecResult) -> R
         ctx.run_warning(&format!(
             "the command output from the sandbox `{id}` exceeded the capture limit and was \
              truncated; redirect large output to a file inside the sandbox and download it with \
-             `hipc sandbox cp`"
+             `hippius sandbox cp`"
         ));
     }
     if let Some(failure) = exec_failure(id, result, &doc) {
@@ -905,8 +905,8 @@ fn extend(ctx: &Context<'_>, args: &SandboxExtend) -> Result<Printed> {
     map_result(ctx, print_body(ctx, &client, &request, gate)).map_err(|err| {
         if err.code() == Code::Conflict && err.hint().is_none() {
             err.with_hint(format!(
-                "run `hipc sandbox get {id}` to see its status; a sandbox that has stopped \
-                 cannot be extended, so run `hipc sandbox create` to launch a new one"
+                "run `hippius sandbox get {id}` to see its status; a sandbox that has stopped \
+                 cannot be extended, so run `hippius sandbox create` to launch a new one"
             ))
         } else {
             err
@@ -1016,10 +1016,10 @@ fn with_not_ready_hint(error: Error, view: &SandboxView, id: &SandboxId) -> Erro
     let hint = match view.status {
         Some(SandboxStatus::Ready) => return error,
         Some(SandboxStatus::Paused) => {
-            format!("run `hipc sandbox start {id} --yes` to resume the paused sandbox")
+            format!("run `hippius sandbox start {id} --yes` to resume the paused sandbox")
         }
         Some(SandboxStatus::Stopped | SandboxStatus::Stopping | SandboxStatus::Failed) => format!(
-            "run `{SANDBOX_LIST_COMMAND} --status ready` to find a ready sandbox, or `hipc \
+            "run `{SANDBOX_LIST_COMMAND} --status ready` to find a ready sandbox, or `hippius \
              sandbox create` to launch a new one; this one has ended"
         ),
         Some(
@@ -1029,7 +1029,7 @@ fn with_not_ready_hint(error: Error, view: &SandboxView, id: &SandboxId) -> Erro
             | SandboxStatus::Other(_),
         )
         | None => format!(
-            "wait until `hipc sandbox get {id}` shows the status `ready`, then run the command \
+            "wait until `hippius sandbox get {id}` shows the status `ready`, then run the command \
              again"
         ),
     };
@@ -1065,7 +1065,7 @@ fn build_env_map(pairs: &[(String, String)]) -> Result<BTreeMap<String, String>>
                     "the `--env` entries exceed `{MAX_ENV_BYTES}` bytes in total, the most the \
                      sandbox agent accepts"
                 ),
-                "shorten the `--env` values, or copy large inputs as a file with `hipc sandbox cp`",
+                "shorten the `--env` values, or copy large inputs as a file with `hippius sandbox cp`",
             ));
         }
         env.insert(key.clone(), value.clone());
@@ -1080,7 +1080,7 @@ fn validate_shell_cmd(cmd: &str) -> Result<()> {
                 "the `--shell` command must be non-empty and at most `{MAX_CMD_BYTES}` bytes of \
                  UTF-8 text"
             ),
-            "pass a non-empty command after `--`, or copy a script into the sandbox with `hipc \
+            "pass a non-empty command after `--`, or copy a script into the sandbox with `hippius \
              sandbox cp`",
         ));
     }
@@ -1158,7 +1158,7 @@ mod tests {
     use super::*;
 
     fn test_ctx() -> (crate::cli::Cli, crate::output::Terminal, Vec<String>) {
-        let cli = crate::cli::Cli::try_parse_from(["hipc", "version"]).unwrap();
+        let cli = crate::cli::Cli::try_parse_from(["hippius", "version"]).unwrap();
         let terminal = crate::output::Terminal::detect();
         (cli, terminal, Vec::new())
     }
@@ -1288,13 +1288,18 @@ mod tests {
             mapped_exp
                 .hint()
                 .unwrap()
-                .contains("hipc sandbox create --yes")
+                .contains("hippius sandbox create --yes")
         );
 
         let runway = Error::new(Failure::PaymentRequired, "low balance")
             .with_details(json!({"code": "compute_runway"}));
         let mapped_rw = map_sandbox_error(&ctx, runway);
-        assert!(mapped_rw.hint().unwrap().contains("hipc billing summary"));
+        assert!(
+            mapped_rw
+                .hint()
+                .unwrap()
+                .contains("hippius billing summary")
+        );
 
         let other = Error::new(Failure::NotFound, "missing");
         assert!(map_sandbox_error(&ctx, other).hint().is_none());
@@ -1324,14 +1329,17 @@ mod tests {
                 .map(str::to_owned)
         };
         assert_eq!(hint_of("ready"), None);
-        assert!(hint_of("paused").unwrap().contains("hipc sandbox start"));
+        assert!(hint_of("paused").unwrap().contains("hippius sandbox start"));
         for ended in ["stopped", "stopping", "failed"] {
             let hint = hint_of(ended).unwrap();
-            assert!(hint.contains("hipc sandbox list --status ready"), "{hint}");
-            assert!(hint.contains("hipc sandbox create"), "{hint}");
+            assert!(
+                hint.contains("hippius sandbox list --status ready"),
+                "{hint}"
+            );
+            assert!(hint.contains("hippius sandbox create"), "{hint}");
         }
         for waiting in ["starting", "provisioning", "suspended", "booting"] {
-            assert!(hint_of(waiting).unwrap().contains("hipc sandbox get"));
+            assert!(hint_of(waiting).unwrap().contains("hippius sandbox get"));
         }
         let no_status: SandboxView = view_of(&json!({}));
         assert!(
@@ -1426,7 +1434,7 @@ mod tests {
 
         // wait_for_ready error paths and already-ready fast path
         let dummy_cfg = hippius::ConfigFile::load(
-            std::env::temp_dir().join("hipc-sandbox-wait-nonexistent.toml"),
+            std::env::temp_dir().join("hippius-sandbox-wait-nonexistent.toml"),
         )
         .unwrap();
         let dummy_client = text_ctx.authed_client(&dummy_cfg).unwrap();
@@ -1588,7 +1596,7 @@ mod tests {
         use crate::commands::compute::app_engine::test_support::AttestedEnv;
 
         let att_env = AttestedEnv::new("sandbox-mtls");
-        let dir = std::env::temp_dir().join(format!("hipc-sbx-mtls-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hippius-sbx-mtls-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1727,7 +1735,7 @@ mod tests {
         };
         let client_for_env = connect
             .load_client(&Context::new(
-                &crate::cli::Cli::try_parse_from(["hipc", "version"])
+                &crate::cli::Cli::try_parse_from(["hippius", "version"])
                     .unwrap()
                     .global,
                 &crate::output::Terminal::detect(),
@@ -1738,7 +1746,7 @@ mod tests {
             .unwrap();
         let terminal = crate::output::Terminal::detect();
         let words: Vec<String> = Vec::new();
-        let cli_yes = crate::cli::Cli::try_parse_from(["hipc", "--yes", "version"]).unwrap();
+        let cli_yes = crate::cli::Cli::try_parse_from(["hippius", "--yes", "version"]).unwrap();
         let ctx_yes = Context::new(
             &cli_yes.global,
             &terminal,
@@ -1975,7 +1983,7 @@ mod tests {
             Code::Usage
         );
 
-        let cli_dry = crate::cli::Cli::try_parse_from(["hipc", "--dry-run", "version"]).unwrap();
+        let cli_dry = crate::cli::Cli::try_parse_from(["hippius", "--dry-run", "version"]).unwrap();
         let ctx_dry = Context::new(
             &cli_dry.global,
             &terminal,
@@ -2061,7 +2069,7 @@ mod tests {
         use crate::commands::compute::app_engine::test_support::AttestedEnv;
 
         let att_env = AttestedEnv::new("sandbox-ws-tunnel");
-        let dir = std::env::temp_dir().join(format!("hipc-sbx-ws-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hippius-sbx-ws-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2191,7 +2199,7 @@ mod tests {
         };
         let terminal = crate::output::Terminal::detect();
         let words: Vec<String> = Vec::new();
-        let cli_yes = crate::cli::Cli::try_parse_from(["hipc", "--yes", "version"]).unwrap();
+        let cli_yes = crate::cli::Cli::try_parse_from(["hippius", "--yes", "version"]).unwrap();
         let ctx_yes = Context::new(
             &cli_yes.global,
             &terminal,
@@ -2199,7 +2207,7 @@ mod tests {
             &words,
             crate::spec::Asks::Never,
         );
-        let cli_dry = crate::cli::Cli::try_parse_from(["hipc", "--dry-run", "version"]).unwrap();
+        let cli_dry = crate::cli::Cli::try_parse_from(["hippius", "--dry-run", "version"]).unwrap();
         let ctx_dry = Context::new(
             &cli_dry.global,
             &terminal,
@@ -2338,7 +2346,7 @@ mod tests {
         use crate::commands::compute::app_engine::test_support::AttestedEnv;
 
         let att_env = AttestedEnv::new("sandbox-lot2");
-        let dir = std::env::temp_dir().join(format!("hipc-sbx-lot2-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hippius-sbx-lot2-{}", std::process::id()));
         drop(std::fs::remove_dir_all(&dir));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2545,7 +2553,7 @@ mod tests {
         };
         let terminal = crate::output::Terminal::detect();
         let words: Vec<String> = Vec::new();
-        let cli_yes = crate::cli::Cli::try_parse_from(["hipc", "--yes", "version"]).unwrap();
+        let cli_yes = crate::cli::Cli::try_parse_from(["hippius", "--yes", "version"]).unwrap();
         let ctx_yes = Context::new(
             &cli_yes.global,
             &terminal,
@@ -2560,7 +2568,7 @@ mod tests {
             &words,
             crate::spec::Asks::Always,
         );
-        let cli_no = crate::cli::Cli::try_parse_from(["hipc", "--no-input", "version"]).unwrap();
+        let cli_no = crate::cli::Cli::try_parse_from(["hippius", "--no-input", "version"]).unwrap();
         let ctx_no = Context::new(
             &cli_no.global,
             &terminal,
@@ -2568,7 +2576,7 @@ mod tests {
             &words,
             crate::spec::Asks::Always,
         );
-        let cli_dry = crate::cli::Cli::try_parse_from(["hipc", "--dry-run", "version"]).unwrap();
+        let cli_dry = crate::cli::Cli::try_parse_from(["hippius", "--dry-run", "version"]).unwrap();
         let ctx_dry = Context::new(
             &cli_dry.global,
             &terminal,

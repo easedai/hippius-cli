@@ -1,4 +1,4 @@
-"""Typed Python wrapper driving `hipc --output json` for Hippius Confidential Sandboxes."""
+"""Typed Python wrapper driving `hippius --output json` for Hippius Confidential Sandboxes."""
 
 from __future__ import annotations
 
@@ -33,8 +33,8 @@ def _validate_job_id(job_id: object) -> str:
     return job_id
 
 
-class HipcError(RuntimeError):
-    """Structured error raised when `hipc` exits with a non-zero status."""
+class HippiusError(RuntimeError):
+    """Structured error raised when `hippius` exits with a non-zero status."""
 
     def __init__(
         self,
@@ -63,9 +63,9 @@ class HipcError(RuntimeError):
 
 @dataclass(frozen=True)
 class SandboxClientOptions:
-    """Connection and profile options shared across `hipc sandbox` invocations."""
+    """Connection and profile options shared across `hippius sandbox` invocations."""
 
-    hipc_bin: str = "hipc"
+    hippius_bin: str = "hippius"
     api_url: str | None = None
     profile: str | None = None
     account: str | None = None
@@ -269,13 +269,13 @@ def _validate_positive_int(val: object, field_name: str) -> int:
     return val
 
 
-def _run_hipc(
+def _run_hippius(
     options: SandboxClientOptions,
     args: Sequence[str],
     *,
     extra_env: Mapping[str, str] | None = None,
 ) -> Any:
-    argv: list[str] = [options.hipc_bin, "--output", "json", "--no-input"]
+    argv: list[str] = [options.hippius_bin, "--output", "json", "--no-input"]
     if options.api_url:
         argv.extend(["--api-url", options.api_url])
     if options.profile:
@@ -290,7 +290,7 @@ def _run_hipc(
 
     child_env = os.environ.copy()
     if options.token is not None:
-        # Never pass tokens on argv where `ps` exposes them (hipc Tenet 8), and always bind the
+        # Never pass tokens on argv where `ps` exposes them (hippius Tenet 8), and always bind the
         # token origin explicitly so an inherited HIPPIUS_API_URL/HIPPIUS_TOKEN_ORIGIN cannot
         # redirect the programmatic token to another host.
         child_env["HIPPIUS_TOKEN"] = options.token
@@ -306,7 +306,7 @@ def _run_hipc(
         env=child_env,
     )
     if proc.returncode != 0:
-        raise _parse_hipc_error(proc.stderr, proc.returncode, proc.stdout)
+        raise _parse_hippius_error(proc.stderr, proc.returncode, proc.stdout)
     stdout = proc.stdout.strip()
     return json.loads(stdout) if stdout else {}
 
@@ -321,7 +321,7 @@ def _parse_partial_stdout(stdout: str) -> Any:
         return stripped
 
 
-def _parse_hipc_error(stderr: str, returncode: int, stdout: str = "") -> HipcError:
+def _parse_hippius_error(stderr: str, returncode: int, stdout: str = "") -> HippiusError:
     partial = _parse_partial_stdout(stdout)
     for line in reversed(stderr.splitlines()):
         stripped = line.strip()
@@ -333,9 +333,9 @@ def _parse_hipc_error(stderr: str, returncode: int, stdout: str = "") -> HipcErr
             continue
         err = parsed.get("error")
         if isinstance(err, dict):
-            return HipcError(
+            return HippiusError(
                 code=str(err.get("code", "internal")),
-                message=str(err.get("message", "hipc command failed")),
+                message=str(err.get("message", "hippius command failed")),
                 exit_code=returncode,
                 hint=err.get("hint"),
                 http_status=err.get("http_status"),
@@ -344,9 +344,9 @@ def _parse_hipc_error(stderr: str, returncode: int, stdout: str = "") -> HipcErr
                 details=err.get("details"),
                 partial_result=partial,
             )
-    return HipcError(
+    return HippiusError(
         code="internal",
-        message=stderr.strip() or f"hipc exited with status {returncode}",
+        message=stderr.strip() or f"hippius exited with status {returncode}",
         exit_code=returncode,
         partial_result=partial,
     )
@@ -440,7 +440,7 @@ class Sandbox:
     ) -> None:
         try:
             self.delete()
-        except HipcError as err:
+        except HippiusError as err:
             if err.code != "not_found":
                 raise
 
@@ -458,7 +458,7 @@ class Sandbox:
         wait: bool = True,
         wait_timeout: int | None = None,
         options: SandboxClientOptions | None = None,
-        hipc_bin: str = "hipc",
+        hippius_bin: str = "hippius",
         api_url: str | None = None,
         profile: str | None = None,
         account: str | None = None,
@@ -469,7 +469,7 @@ class Sandbox:
         request_timeout: int | None = None,
     ) -> Sandbox:
         opts = options or SandboxClientOptions(
-            hipc_bin=hipc_bin,
+            hippius_bin=hippius_bin,
             api_url=api_url,
             profile=profile,
             account=account,
@@ -503,7 +503,7 @@ class Sandbox:
         if env:
             for key, value in env.items():
                 args.append(f"--env={key}={value}")
-        doc = _run_hipc(opts, args)
+        doc = _run_hippius(opts, args)
         return cls(doc, opts)
 
     @classmethod
@@ -512,7 +512,7 @@ class Sandbox:
         sandbox_id: str,
         *,
         options: SandboxClientOptions | None = None,
-        hipc_bin: str = "hipc",
+        hippius_bin: str = "hippius",
         api_url: str | None = None,
         profile: str | None = None,
         account: str | None = None,
@@ -524,7 +524,7 @@ class Sandbox:
     ) -> Sandbox:
         valid_id = _validate_sandbox_id(sandbox_id)
         opts = options or SandboxClientOptions(
-            hipc_bin=hipc_bin,
+            hippius_bin=hippius_bin,
             api_url=api_url,
             profile=profile,
             account=account,
@@ -534,7 +534,7 @@ class Sandbox:
             direct=direct,
             request_timeout=request_timeout,
         )
-        doc = _run_hipc(opts, ["sandbox", "get", "--", valid_id])
+        doc = _run_hippius(opts, ["sandbox", "get", "--", valid_id])
         return cls(doc, opts)
 
     @classmethod
@@ -544,7 +544,7 @@ class Sandbox:
         status: str | None = None,
         limit: int | None = None,
         options: SandboxClientOptions | None = None,
-        hipc_bin: str = "hipc",
+        hippius_bin: str = "hippius",
         api_url: str | None = None,
         profile: str | None = None,
         account: str | None = None,
@@ -555,7 +555,7 @@ class Sandbox:
         request_timeout: int | None = None,
     ) -> list[Sandbox]:
         opts = options or SandboxClientOptions(
-            hipc_bin=hipc_bin,
+            hippius_bin=hippius_bin,
             api_url=api_url,
             profile=profile,
             account=account,
@@ -570,7 +570,7 @@ class Sandbox:
             args.append(f"--status={status}")
         if limit is not None:
             args.extend(["--limit", str(limit)])
-        doc = _run_hipc(opts, args)
+        doc = _run_hippius(opts, args)
         items = doc.get("items", [])
         return [cls(item, opts) for item in items if isinstance(item, Mapping)]
 
@@ -580,15 +580,15 @@ class Sandbox:
         *,
         expected_measurement: str | None = None,
         expected_owner_pk: str | None = None,
-        hipc_bin: str = "hipc",
+        hippius_bin: str = "hippius",
     ) -> ReceiptVerification:
-        opts = SandboxClientOptions(hipc_bin=hipc_bin)
+        opts = SandboxClientOptions(hippius_bin=hippius_bin)
         args: list[str] = ["sandbox", "verify-receipt", f"--receipt-file={receipt_file}"]
         if expected_measurement:
             args.append(f"--expected-measurement={expected_measurement}")
         if expected_owner_pk:
             args.append(f"--expected-owner-pk={expected_owner_pk}")
-        doc = _run_hipc(opts, args)
+        doc = _run_hippius(opts, args)
         return ReceiptVerification.from_dict(doc)
 
     def _workload_flags(self) -> list[str]:
@@ -600,7 +600,7 @@ class Sandbox:
         return flags
 
     def refresh(self) -> Sandbox:
-        doc = _run_hipc(self._options, ["sandbox", "get", "--", self._sandbox_id])
+        doc = _run_hippius(self._options, ["sandbox", "get", "--", self._sandbox_id])
         self._data = dict(doc)
         return self
 
@@ -632,9 +632,9 @@ class Sandbox:
         args.append("--")
         args.extend(argv_parts)
         try:
-            doc = _run_hipc(self._options, args)
+            doc = _run_hippius(self._options, args)
             return ExecResult.from_dict(doc)
-        except HipcError as err:
+        except HippiusError as err:
             if not check and isinstance(err.details, Mapping) and "stdout" in err.details:
                 return ExecResult.from_dict(err.details)
             raise
@@ -665,12 +665,12 @@ class Sandbox:
                 args.append(f"--env={key}={value}")
         args.append("--")
         args.extend(argv_parts)
-        doc = _run_hipc(self._options, args)
+        doc = _run_hippius(self._options, args)
         return DetachedJob.from_dict(doc)
 
     def jobs(self) -> list[DetachedJob]:
         args = ["sandbox", "jobs", "list", *self._workload_flags(), "--", self._sandbox_id]
-        doc = _run_hipc(self._options, args)
+        doc = _run_hippius(self._options, args)
         items = doc.get("items", [])
         return [DetachedJob.from_dict(item) for item in items if isinstance(item, Mapping)]
 
@@ -688,7 +688,7 @@ class Sandbox:
             self._sandbox_id,
             valid_job_id,
         ]
-        doc = _run_hipc(self._options, args)
+        doc = _run_hippius(self._options, args)
         return DetachedJob.from_dict(doc)
 
     def job_logs(
@@ -705,7 +705,7 @@ class Sandbox:
         if stderr:
             args.append("--stderr")
         args.extend(["--", self._sandbox_id, valid_job_id])
-        doc = _run_hipc(self._options, args)
+        doc = _run_hippius(self._options, args)
         return JobLog.from_dict(doc)
 
     def kill_job(self, job_id: str) -> dict[str, Any]:
@@ -720,7 +720,7 @@ class Sandbox:
             self._sandbox_id,
             valid_job_id,
         ]
-        return dict(_run_hipc(self._options, args))
+        return dict(_run_hippius(self._options, args))
 
     def upload(
         self,
@@ -738,7 +738,7 @@ class Sandbox:
         if mode:
             args.extend(["--mode", mode])
         args.extend(["--", local_str, f"{self._sandbox_id}:{remote_path}"])
-        doc = _run_hipc(self._options, args)
+        doc = _run_hippius(self._options, args)
         return TransferResult.from_dict(doc)
 
     def download(
@@ -759,21 +759,21 @@ class Sandbox:
             f"{self._sandbox_id}:{remote_path}",
             local_str,
         ]
-        doc = _run_hipc(self._options, args)
+        doc = _run_hippius(self._options, args)
         return TransferResult.from_dict(doc)
 
     def list_files(self, path: str = "/workspace") -> list[DirectoryEntry]:
         args = ["sandbox", "ls", *self._workload_flags(), "--", self._sandbox_id, path]
-        doc = _run_hipc(self._options, args)
+        doc = _run_hippius(self._options, args)
         items = doc.get("items", [])
         return [DirectoryEntry.from_dict(item) for item in items if isinstance(item, Mapping)]
 
     def remove_file(self, path: str) -> dict[str, Any]:
         args = ["sandbox", "rm", "--yes", *self._workload_flags(), "--", self._sandbox_id, path]
-        return dict(_run_hipc(self._options, args))
+        return dict(_run_hippius(self._options, args))
 
     def extend(self, ttl_seconds: int) -> Sandbox:
-        doc = _run_hipc(
+        doc = _run_hippius(
             self._options,
             ["sandbox", "extend", "--ttl", str(ttl_seconds), "--yes", "--", self._sandbox_id],
         )
@@ -786,7 +786,7 @@ class Sandbox:
         if idempotency_key:
             args.append(f"--idempotency-key={idempotency_key}")
         args.extend(["--", self._sandbox_id])
-        doc = _run_hipc(self._options, args)
+        doc = _run_hippius(self._options, args)
         self._data = {**self._data, **dict(doc), "sandbox_id": self._sandbox_id}
         return self
 
@@ -806,7 +806,7 @@ class Sandbox:
         elif wait_timeout is not None:
             args.extend(["--wait-timeout", str(wait_timeout)])
         args.extend(["--", self._sandbox_id])
-        doc = _run_hipc(self._options, args)
+        doc = _run_hippius(self._options, args)
         self._data = {**self._data, **dict(doc), "sandbox_id": self._sandbox_id}
         return self
 
@@ -825,7 +825,7 @@ class Sandbox:
         wait: bool = True,
         wait_timeout: int | None = None,
     ) -> dict[str, Any]:
-        """Promote this sandbox into a full persistent VM via `hipc sandbox convert-to-vm`."""
+        """Promote this sandbox into a full persistent VM via `hippius sandbox convert-to-vm`."""
         args: list[str] = ["sandbox", "convert-to-vm", "--yes", *self._workload_flags()]
         if name is not None:
             checked_name = _validate_non_flag_str(name, "name", allow_spaces=True)
@@ -861,7 +861,7 @@ class Sandbox:
         extra_env = (
             {"HIPPIUS_SEAL_PASSPHRASE": seal_passphrase} if seal_passphrase is not None else None
         )
-        doc = dict(_run_hipc(self._options, args, extra_env=extra_env))
+        doc = dict(_run_hippius(self._options, args, extra_env=extra_env))
         vm_id = doc.get("vm_id")
         if isinstance(vm_id, str) and vm_id:
             self._data["converted_vm_id"] = vm_id
@@ -874,6 +874,6 @@ class Sandbox:
         if idempotency_key:
             args.append(f"--idempotency-key={idempotency_key}")
         args.extend(["--", self._sandbox_id])
-        doc = dict(_run_hipc(self._options, args))
+        doc = dict(_run_hippius(self._options, args))
         self._data = doc
         return doc

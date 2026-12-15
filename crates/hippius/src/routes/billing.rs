@@ -182,7 +182,7 @@ pub struct GammaConversionBody<'a> {
     pub amount: &'a str,
 }
 
-/// What a route that starts a card checkout answers, as far as `hipc` decides on it: the
+/// What a route that starts a card checkout answers, as far as `hippius` decides on it: the
 /// Drive and S3 subscribe, a top-up, and the auto-reload card setup.
 #[derive(Debug, Default, Deserialize)]
 pub struct Checkout {
@@ -194,7 +194,7 @@ pub struct Checkout {
     pub checkout_url: Option<String>,
 }
 
-/// The billing profile of [`PROFILE`], as far as `hipc` decides on it.
+/// The billing profile of [`PROFILE`], as far as `hippius` decides on it.
 #[derive(Debug, Default, Deserialize)]
 pub struct Profile {
     /// Where the invoices and billing emails go.
@@ -202,7 +202,7 @@ pub struct Profile {
     pub billing_email: Option<String>,
 }
 
-/// The auto-reload setting of [`AUTO_RELOAD`], as far as `hipc` decides on it. A field not
+/// The auto-reload setting of [`AUTO_RELOAD`], as far as `hippius` decides on it. A field not
 /// in the shape the `PUT` takes reads as `None`.
 #[derive(Debug, Default, Deserialize)]
 #[expect(
@@ -249,7 +249,7 @@ pub enum AutoReloadState {
     Cooldown,
     /// The month's cap is spent.
     MonthlyCapReached,
-    /// A state `hipc` does not know.
+    /// A state `hippius` does not know.
     Other(String),
 }
 
@@ -327,7 +327,7 @@ fn planck<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> 
 }
 
 /// One hAlpha purchase, from [`NATIVE_BUY`] or a row of [`NATIVE_PURCHASES`], as far as
-/// `hipc` decides on it.
+/// `hippius` decides on it.
 #[derive(Debug, Default, Deserialize)]
 pub struct Purchase {
     /// Its id as text, whether the API sends a number or a string, as the console matches
@@ -362,7 +362,7 @@ pub enum PurchaseStatus {
     Completed,
     /// Refused by the chain.
     Failed,
-    /// A status `hipc` does not know.
+    /// A status `hippius` does not know.
     Other(String),
     /// A status that is not text.
     NotText,
@@ -409,7 +409,7 @@ impl<'de> Deserialize<'de> for PurchaseStatus {
     }
 }
 
-/// The answer of [`GAMMA_HOTKEY_CHALLENGE`], as far as `hipc` decides on it.
+/// The answer of [`GAMMA_HOTKEY_CHALLENGE`], as far as `hippius` decides on it.
 #[derive(Debug, Default, Deserialize)]
 pub struct HotkeyChallenge {
     /// The text the hotkey signs.
@@ -420,7 +420,7 @@ pub struct HotkeyChallenge {
     pub nonce: Option<String>,
 }
 
-/// A gamma conversion of [`GAMMA_CONVERSION_CREATE`], as far as `hipc` decides on it.
+/// A gamma conversion of [`GAMMA_CONVERSION_CREATE`], as far as `hippius` decides on it.
 #[derive(Debug, Default, Deserialize)]
 pub struct GammaConversion {
     /// The conversion's id.

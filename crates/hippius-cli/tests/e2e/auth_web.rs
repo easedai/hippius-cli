@@ -1,5 +1,5 @@
-//! End-to-end tests for `hipc auth login --web` (device-code browser sign-in) and
-//! `hipc auth logout [--local-only]` (server-side self-revocation).
+//! End-to-end tests for `hippius auth login --web` (device-code browser sign-in) and
+//! `hippius auth logout [--local-only]` (server-side self-revocation).
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::Stdio;
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::common::terminal::{Screen, pty};
 use crate::common::{
-    self, ACCOUNTS, Hipc, Home, ME, MEMBER, PROJECT, Reply, Server, no_server, route_each_of,
+    self, ACCOUNTS, Hippius, Home, ME, MEMBER, PROJECT, Reply, Server, no_server, route_each_of,
     route_of,
 };
 
@@ -78,7 +78,7 @@ fn web_login_polls_unauthenticated_stores_metadata_and_manual_login_clears_it() 
         server.url()
     ));
 
-    let run = Hipc::against(&home, &server)
+    let run = Hippius::against(&home, &server)
         .env("HIPPIUS_ACCOUNT", MEMBER)
         .env("HIPPIUS_PROJECT", PROJECT)
         .run(&[
@@ -119,7 +119,7 @@ fn web_login_polls_unauthenticated_stores_metadata_and_manual_login_clears_it() 
         assert_eq!(req.header("x-hippius-project"), None);
     }
 
-    let status = Hipc::tokenless(&home, &server)
+    let status = Hippius::tokenless(&home, &server)
         .run(&["auth", "status"])
         .ok();
     assert_eq!(status["token_source"], "config");
@@ -130,7 +130,7 @@ fn web_login_polls_unauthenticated_stores_metadata_and_manual_login_clears_it() 
 
     // Replacing with `--token-file` clears stale `token_id`, `token_label`, and `scopes`.
     let manual = home.file("manual.tok", b"manual-replacement-token-9876\n");
-    Hipc::tokenless(&home, &server)
+    Hippius::tokenless(&home, &server)
         .run(&[
             "auth",
             "login",
@@ -139,7 +139,7 @@ fn web_login_polls_unauthenticated_stores_metadata_and_manual_login_clears_it() 
             "--yes",
         ])
         .ok();
-    let after = Hipc::tokenless(&home, &server)
+    let after = Hippius::tokenless(&home, &server)
         .run(&["auth", "status"])
         .ok();
     assert_eq!(after["token_id"], Value::Null);
@@ -166,7 +166,7 @@ fn web_login_prints_verification_notice_even_in_json_and_quiet_modes() {
         ),
     ]);
     let home = Home::new();
-    let run = Hipc::tokenless(&home, &server).run(&[
+    let run = Hippius::tokenless(&home, &server).run(&[
         "--json",
         "--quiet",
         "auth",
@@ -190,7 +190,7 @@ fn web_login_dry_run_and_preflight_guards_send_nothing() {
     let server = Server::start(vec![]);
     let home = Home::new();
 
-    let dry = Hipc::without_api_url(&home)
+    let dry = Hippius::without_api_url(&home)
         .run(&["auth", "login", "--web", "--dry-run"])
         .ok();
     assert_eq!(dry["dry_run"], true);
@@ -215,7 +215,7 @@ fn web_login_dry_run_and_preflight_guards_send_nothing() {
     assert!(dry["label"].as_str().is_some_and(|s| !s.is_empty()));
     assert_eq!(dry["opens_browser"], false);
 
-    let opt_in_dry = Hipc::new(&home)
+    let opt_in_dry = Hippius::new(&home)
         .run(&[
             "--dry-run",
             "auth",
@@ -244,21 +244,23 @@ fn web_login_dry_run_and_preflight_guards_send_nothing() {
         &["auth", "login", "--web", "--scopes", "", "--yes"],
         &["auth", "login", "--web", "--label", "bad label", "--yes"],
     ] {
-        Hipc::tokenless(&home, &server).run(args).fails(2, "usage");
+        Hippius::tokenless(&home, &server)
+            .run(args)
+            .fails(2, "usage");
     }
 
-    Hipc::tokenless(&home, &server)
+    Hippius::tokenless(&home, &server)
         .run(&["auth", "login", "--web", "--no-browser"])
         .fails(2, "confirmation_required");
 
     home.write_config(
         "[profiles.default]\ntoken = \"existing-tok-1234\"\ntoken_origin = \"https://api.hippius.com\"\n",
     );
-    let dry_replace = Hipc::without_api_url(&home)
+    let dry_replace = Hippius::without_api_url(&home)
         .run(&["auth", "login", "--web", "--dry-run"])
         .ok();
     assert_eq!(dry_replace["replaces_token"], true);
-    Hipc::without_api_url(&home)
+    Hippius::without_api_url(&home)
         .run(&["auth", "login", "--web", "--no-browser"])
         .fails(2, "confirmation_required");
 
@@ -281,7 +283,7 @@ fn web_login_handles_denied_expired_and_invalid_grant_responses() {
             Reply::json(400, r#"{"error":"access_denied"}"#),
         ),
     ]);
-    let err = Hipc::tokenless(&home, &denied_srv)
+    let err = Hippius::tokenless(&home, &denied_srv)
         .run(&["auth", "login", "--web", "--no-browser", "--yes"])
         .fails_with_notes(1, "auth");
     assert_eq!(err["message"], "sign-in was denied in the console");
@@ -300,7 +302,7 @@ fn web_login_handles_denied_expired_and_invalid_grant_responses() {
             Reply::json(400, r#"{"error":"expired_token"}"#),
         ),
     ]);
-    let err = Hipc::tokenless(&home, &expired_srv)
+    let err = Hippius::tokenless(&home, &expired_srv)
         .run(&["auth", "login", "--web", "--no-browser", "--yes"])
         .fails_with_notes(1, "timeout");
     assert_eq!(
@@ -320,7 +322,7 @@ fn web_login_handles_denied_expired_and_invalid_grant_responses() {
             Reply::json(503, r#"{"detail":"busy"}"#).header("Retry-After", "5"),
         ),
     ]);
-    let err = Hipc::tokenless(&home, &deadline_srv)
+    let err = Hippius::tokenless(&home, &deadline_srv)
         .run(&["auth", "login", "--web", "--no-browser", "--yes"])
         .fails_with_notes(1, "timeout");
     assert_eq!(
@@ -353,7 +355,7 @@ fn web_login_recovers_from_transient_503_and_scrubs_upstream_leaks() {
             ),
         ),
     ]);
-    let run = Hipc::tokenless(&home, &invalid_srv).run(&[
+    let run = Hippius::tokenless(&home, &invalid_srv).run(&[
         "auth",
         "login",
         "--web",
@@ -390,7 +392,7 @@ fn web_login_recovers_from_transient_503_and_scrubs_upstream_leaks() {
         ),
     ]);
     let ok_home = Home::new();
-    let ok_run = Hipc::tokenless(&ok_home, &recover_srv).run(&[
+    let ok_run = Hippius::tokenless(&ok_home, &recover_srv).run(&[
         "--output",
         "text",
         "auth",
@@ -446,8 +448,13 @@ fn web_login_rejects_malformed_poll_bodies_without_leaking_device_code() {
             ),
             route_of(&auth::DEVICE_POLL, [], reply),
         ]);
-        let run =
-            Hipc::tokenless(&home, &srv).run(&["auth", "login", "--web", "--no-browser", "--yes"]);
+        let run = Hippius::tokenless(&home, &srv).run(&[
+            "auth",
+            "login",
+            "--web",
+            "--no-browser",
+            "--yes",
+        ]);
         let err = run.fails_with_notes(1, expected_code);
         assert_eq!(err["side_effects"], side_effects);
         assert_eq!(
@@ -473,7 +480,7 @@ fn web_login_requires_exact_200_and_revokes_non_pat_bearers() {
             &start_json("https://console.hippius.com/auth/device", 600, 5),
         ),
     )]);
-    let err_start = Hipc::tokenless(&home, &start_201)
+    let err_start = Hippius::tokenless(&home, &start_201)
         .run(&["auth", "login", "--web", "--no-browser", "--yes"])
         .fails(1, "internal");
     assert!(
@@ -500,7 +507,7 @@ fn web_login_requires_exact_200_and_revokes_non_pat_bearers() {
         ),
         route_of(&auth::TOKEN_REVOKE_SELF, [], Reply::json(200, REVOKED)),
     ]);
-    let err_201 = Hipc::tokenless(&home, &poll_201_tok)
+    let err_201 = Hippius::tokenless(&home, &poll_201_tok)
         .run(&["auth", "login", "--web", "--no-browser", "--yes"])
         .fails_with_notes(1, "internal");
     assert_eq!(err_201["side_effects"], "partial");
@@ -528,7 +535,7 @@ fn web_login_requires_exact_200_and_revokes_non_pat_bearers() {
             ),
             route_of(&auth::DEVICE_POLL, [], reply),
         ]);
-        let err_202 = Hipc::tokenless(&home, &poll_202)
+        let err_202 = Hippius::tokenless(&home, &poll_202)
             .run(&["auth", "login", "--web", "--no-browser", "--yes"])
             .fails_with_notes(1, "internal");
         assert_eq!(err_202["side_effects"], "none");
@@ -558,7 +565,7 @@ fn web_login_revokes_wrong_prefix_bearer_and_notes_failed_cleanup() {
             Reply::json(500, r#"{"detail":"down"}"#),
         ),
     ]);
-    let err_non_pat = Hipc::tokenless(&home, &non_pat_srv)
+    let err_non_pat = Hippius::tokenless(&home, &non_pat_srv)
         .run(&["auth", "login", "--web", "--no-browser", "--yes"])
         .fails_with_notes(1, "internal");
     assert_eq!(err_non_pat["side_effects"], "partial");
@@ -764,7 +771,9 @@ fn a_browser_flag_starts_the_sign_in_and_paste_needs_a_terminal() {
             ),
         ]);
         let args = [&["auth", "login"][..], flags, &["--yes"]].concat();
-        Hipc::tokenless(&home, &server).run(&args).ok_with_notes();
+        Hippius::tokenless(&home, &server)
+            .run(&args)
+            .ok_with_notes();
         let requests = server.requests();
         assert_eq!(requests.len(), 2, "{flags:?}");
         if flags.contains(&"--name") {
@@ -773,7 +782,7 @@ fn a_browser_flag_starts_the_sign_in_and_paste_needs_a_terminal() {
         assert!(home.config_text().contains(PAT_TOKEN), "{flags:?}");
     }
     let home = Home::new();
-    let error = Hipc::without_api_url(&home)
+    let error = Hippius::without_api_url(&home)
         .run(&["auth", "login", "--paste"])
         .fails(2, "usage");
     assert_eq!(
@@ -798,7 +807,7 @@ fn issue_152_web_login_checks_the_config_before_the_sign_in() {
     std::fs::create_dir(&dir).unwrap();
     chmod(&dir, 0o500);
     let server = Server::start(vec![]);
-    let error = Hipc::tokenless(&home, &server)
+    let error = Hippius::tokenless(&home, &server)
         .run(&["auth", "login", "--web", "--no-browser", "--yes"])
         .fails(2, "usage");
     chmod(&dir, 0o700);
@@ -824,7 +833,7 @@ fn issue_152_web_login_checks_the_config_before_the_sign_in() {
         ),
         route_of(&auth::TOKEN_REVOKE_SELF, [], Reply::json(200, REVOKED)),
     ]);
-    let error = Hipc::tokenless(&home, &server)
+    let error = Hippius::tokenless(&home, &server)
         .run(&["auth", "login", "--web", "--no-browser", "--yes"])
         .fails_with_notes(1, "internal");
     chmod(&dir, 0o700);
@@ -838,7 +847,7 @@ fn issue_152_web_login_checks_the_config_before_the_sign_in() {
     let hint = error["hint"].as_str().unwrap();
     assert!(
         hint.starts_with(&format!(
-            "run `chmod 700 {}`, then run `hipc ",
+            "run `chmod 700 {}`, then run `hippius ",
             dir.display()
         )) && hint.ends_with("auth login --web` to start a new browser sign-in"),
         "{hint}"
@@ -956,7 +965,7 @@ fn web_login_revokes_orphaned_pat_on_cas_race_or_contract_mismatch() {
         ),
         route_of(&auth::TOKEN_REVOKE_SELF, [], Reply::json(200, REVOKED)),
     ]);
-    let cas_err = Hipc::tokenless(&cas_home, &cas_srv)
+    let cas_err = Hippius::tokenless(&cas_home, &cas_srv)
         .run(&["auth", "login", "--web", "--no-browser", "--yes"])
         .fails_with_notes(1, "conflict");
     assert_eq!(cas_err["side_effects"], "partial");
@@ -1010,7 +1019,7 @@ fn web_login_revokes_orphaned_pat_on_cas_race_or_contract_mismatch() {
             Reply::json(500, r#"{"detail":"down"}"#),
         ),
     ]);
-    let fail_err = Hipc::tokenless(&cas_fail_home, &cas_fail_srv)
+    let fail_err = Hippius::tokenless(&cas_fail_home, &cas_fail_srv)
         .run(&["auth", "login", "--web", "--no-browser", "--yes"])
         .fails_with_notes(1, "conflict");
     assert_eq!(fail_err["side_effects"], "partial");
@@ -1052,7 +1061,7 @@ fn web_login_revokes_pat_on_scope_escalation_and_blocks_encoded_argv_secrets() {
             Reply::json(401, r#"{"detail":"already gone"}"#),
         ),
     ]);
-    let err = Hipc::tokenless(&home, &bad_scope_srv)
+    let err = Hippius::tokenless(&home, &bad_scope_srv)
         .run(&[
             "auth",
             "login",
@@ -1073,7 +1082,7 @@ fn web_login_revokes_pat_on_scope_escalation_and_blocks_encoded_argv_secrets() {
         "hipc%5Fpat%5F0123456789abcdef",
         "hipc%5fdev%5fa1b2c3d4e5f60718",
     ] {
-        let run = Hipc::new(&home).run(&["--profile", secret, "version"]);
+        let run = Hippius::new(&home).run(&["--profile", secret, "version"]);
         let err = run.fails(2, "usage");
         assert!(
             err["message"]
@@ -1090,11 +1099,11 @@ fn web_login_revokes_pat_on_scope_escalation_and_blocks_encoded_argv_secrets() {
 #[test]
 fn a_name_holding_a_token_prefix_is_not_refused_as_a_token() {
     let home = Home::new();
-    let doc = Hipc::new(&home)
+    let doc = Hippius::new(&home)
         .run(&["--json", "--profile", "hipc_dev_team", "version"])
         .ok();
     assert!(doc["version"].is_string());
-    let doc = Hipc::tokenless(&home, &Server::start(vec![]))
+    let doc = Hippius::tokenless(&home, &Server::start(vec![]))
         .run(&[
             "--json",
             "auth",
@@ -1107,7 +1116,7 @@ fn a_name_holding_a_token_prefix_is_not_refused_as_a_token() {
         .ok();
     assert_eq!(doc["dry_run"], true);
     // A flag that only starts with a prefix is an unknown flag, which clap names.
-    let run = Hipc::new(&home).run(&["--json", "version", "--hipc_pat_zzz"]);
+    let run = Hippius::new(&home).run(&["--json", "version", "--hipc_pat_zzz"]);
     let err = run.fails(2, "usage");
     let message = err["message"].as_str().unwrap();
     assert!(!message.contains("holds an API token"), "{message}");
@@ -1128,7 +1137,7 @@ fn logout_revokes_stored_token_and_handles_204_401_and_409_legacy() {
          token_id = \"tok_abc\"\ntoken_label = \"box\"\ntoken_scopes = [\"read\"]\n",
         bound_srv.url()
     ));
-    let doc = Hipc::new(&home)
+    let doc = Hippius::new(&home)
         .env("HIPPIUS_API_URL", other_srv.url())
         .with_env_token(other_srv.url(), "env-token-must-never-be-revoked")
         .run(&["--json", "auth", "logout", "--yes"])
@@ -1161,7 +1170,7 @@ fn logout_revokes_stored_token_and_handles_204_401_and_409_legacy() {
         "[profiles.default]\ntoken = \"{PAT_TOKEN}\"\ntoken_id = \"{TOKEN_ID}\"\ntoken_origin = \"{}\"\n",
         srv_401.url()
     ));
-    let doc = Hipc::tokenless(&home, &srv_401)
+    let doc = Hippius::tokenless(&home, &srv_401)
         .run(&["auth", "logout", "--yes"])
         .ok();
     assert_eq!(doc["server_revoked"], false);
@@ -1177,7 +1186,7 @@ fn logout_revokes_stored_token_and_handles_204_401_and_409_legacy() {
          token_origin = \"{}\"\n",
         srv_409.url()
     ));
-    let text_run = Hipc::tokenless(&home, &srv_409)
+    let text_run = Hippius::tokenless(&home, &srv_409)
         .run(&["--output", "text", "auth", "logout", "--revoke", "--yes"]);
     assert_eq!(text_run.code(), Some(0), "{}", text_run.stderr());
     assert!(
@@ -1203,7 +1212,7 @@ fn logout_refuses_a_read_only_config_before_it_revokes() {
         server.url()
     ));
     std::fs::set_permissions(home.config(), std::fs::Permissions::from_mode(0o400)).unwrap();
-    let error = Hipc::tokenless(&home, &server)
+    let error = Hippius::tokenless(&home, &server)
         .run(&["auth", "logout", "--yes"])
         .fails(2, "usage");
     assert_eq!(error["side_effects"], "none");
@@ -1238,7 +1247,7 @@ fn logout_keeps_the_token_when_the_revocation_is_not_confirmed() {
             "[profiles.default]\ntoken = \"{PAT_TOKEN}\"\ntoken_id = \"{TOKEN_ID}\"\ntoken_origin = \"{}\"\n",
             server.url()
         ));
-        let run = Hipc::against(&home, &server).run(&["auth", "logout", "--yes"]);
+        let run = Hippius::against(&home, &server).run(&["auth", "logout", "--yes"]);
         assert_eq!(run.code(), Some(1), "{status} {body}: {}", run.stderr());
         assert!(
             run.stderr()
@@ -1266,29 +1275,29 @@ fn logout_fails_closed_on_5xx_other_409_and_network_errors() {
         "[profiles.default]\ntoken = \"{PAT_TOKEN}\"\ntoken_id = \"{TOKEN_ID}\"\ntoken_origin = \"{}\"\n",
         srv_500.url()
     ));
-    let err_500 = Hipc::tokenless(&home, &srv_500)
+    let err_500 = Hippius::tokenless(&home, &srv_500)
         .run(&["auth", "logout", "--yes"])
         .fails(1, "internal");
     assert!(
         err_500["hint"]
             .as_str()
             .unwrap()
-            .contains("hipc auth logout --local-only --yes")
+            .contains("hippius auth logout --local-only --yes")
     );
     assert!(home.config_text().contains(PAT_TOKEN));
 
-    let err_409 = Hipc::tokenless(&home, &srv_500)
+    let err_409 = Hippius::tokenless(&home, &srv_500)
         .run(&["auth", "logout", "--yes"])
         .fails(1, "conflict");
     assert!(
         err_409["hint"]
             .as_str()
             .unwrap()
-            .contains("hipc auth logout --local-only --yes")
+            .contains("hippius auth logout --local-only --yes")
     );
     assert!(home.config_text().contains(PAT_TOKEN));
 
-    Hipc::tokenless(&home, &srv_500)
+    Hippius::tokenless(&home, &srv_500)
         .run(&["auth", "logout", "--yes"])
         .fails(1, "conflict");
     assert!(home.config_text().contains(PAT_TOKEN));
@@ -1312,7 +1321,7 @@ fn logout_handles_concurrent_config_changes_and_local_only_fallback() {
         "[profiles.default]\ntoken = \"{PAT_TOKEN}\"\ntoken_id = \"{TOKEN_ID}\"\ntoken_origin = \"{}\"\n",
         srv_cleared.url()
     ));
-    let cleared_doc = Hipc::tokenless(&home, &srv_cleared)
+    let cleared_doc = Hippius::tokenless(&home, &srv_cleared)
         .run(&["auth", "logout", "--yes"])
         .ok();
     assert_eq!(cleared_doc["server_revoked"], true);
@@ -1335,7 +1344,7 @@ fn logout_handles_concurrent_config_changes_and_local_only_fallback() {
         "[profiles.default]\ntoken = \"{PAT_TOKEN}\"\ntoken_id = \"{TOKEN_ID}\"\ntoken_origin = \"{}\"\n",
         srv_swapped.url()
     ));
-    let swapped_err = Hipc::tokenless(&home, &srv_swapped)
+    let swapped_err = Hippius::tokenless(&home, &srv_swapped)
         .run(&["auth", "logout", "--yes"])
         .fails(1, "conflict");
     assert_eq!(swapped_err["side_effects"], "partial");
@@ -1345,18 +1354,18 @@ fn logout_handles_concurrent_config_changes_and_local_only_fallback() {
         "[profiles.default]\ntoken = \"{PAT_TOKEN}\"\ntoken_id = \"{TOKEN_ID}\"\ntoken_origin = \"{}\"\n",
         no_server()
     ));
-    let err_net = Hipc::new(&home)
+    let err_net = Hippius::new(&home)
         .run(&["auth", "logout", "--yes"])
         .fails(1, "unavailable");
     assert!(
         err_net["hint"]
             .as_str()
             .unwrap()
-            .contains("hipc auth logout --local-only --yes")
+            .contains("hippius auth logout --local-only --yes")
     );
     assert!(home.config_text().contains(PAT_TOKEN));
 
-    let local_ok = Hipc::new(&home)
+    let local_ok = Hippius::new(&home)
         .run(&["auth", "logout", "--local-only", "--yes"])
         .ok();
     assert_eq!(
@@ -1392,7 +1401,7 @@ fn logout_distinguishes_revoked_vs_unrevoked_local_write_failures() {
         "[profiles.default]\ntoken = \"{PAT_TOKEN}\"\ntoken_id = \"{TOKEN_ID}\"\ntoken_origin = \"{}\"\n",
         srv_200.url()
     ));
-    let chmod_err = Hipc::tokenless(&chmod_home, &srv_200)
+    let chmod_err = Hippius::tokenless(&chmod_home, &srv_200)
         .run(&["auth", "logout", "--yes"])
         .fails(1, "internal");
     assert_eq!(chmod_err["side_effects"], "partial");
@@ -1426,7 +1435,7 @@ fn logout_distinguishes_revoked_vs_unrevoked_local_write_failures() {
          token_origin = \"{}\"\n",
         srv_legacy.url()
     ));
-    let run = Hipc::tokenless(&legacy_home, &srv_legacy)
+    let run = Hippius::tokenless(&legacy_home, &srv_legacy)
         .run(&["--json", "auth", "logout", "--revoke", "--yes"]);
     let err = run.fails(2, "usage");
     assert_eq!(err["side_effects"], "none");

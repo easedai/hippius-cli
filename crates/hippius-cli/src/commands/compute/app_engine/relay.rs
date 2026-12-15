@@ -165,7 +165,7 @@ impl RelayWarm {
     /// Resolves the effective minimum `guest_release`: `override_min` when explicitly supplied,
     /// else the highest `guest_release` of each image across every active (non-revoked)
     /// manifest in the verified release index, failing closed if any active manifest is
-    /// missing or invalid: a manifest this build cannot parse needs a newer `hipc` first.
+    /// missing or invalid: a manifest this build cannot parse needs a newer `hippius` first.
     pub(super) fn resolve_min_guest_release(
         &mut self,
         ctx: &Context<'_>,
@@ -482,7 +482,7 @@ mod tests {
 
         assert!(RelayConfig::production().is_ok());
         let fx = AttestedEnv::new("relay");
-        let cli = parse_cli(&["hipc", "version"]);
+        let cli = parse_cli(&["hippius", "version"]);
 
         // Error and fallback branches on fetch_index, warm_latest, and warm_for_evidence.
         let rev_other = "ee".repeat(32);
@@ -672,7 +672,7 @@ mod tests {
         let fx = Arc::new(AttestedEnv::new("relay-cache"));
         let api = start_relay_api(&fx, Arc::new(|| b"{}".to_vec()));
         let cfg = fx.relay_cfg(&api.url(), 9443);
-        let cli = parse_cli(&["hipc", "version"]);
+        let cli = parse_cli(&["hippius", "version"]);
         with_ctx(&cli.global, Mode::Json, Asks::Never, |ctx| {
             let client = cfg.load_client(ctx).unwrap();
             let sha = fx.manifest_sha.as_str();
@@ -697,7 +697,7 @@ mod tests {
         use super::super::test_support::{ApiMock, AttestedEnv, parse_cli, sign_index_docs_at_seq};
 
         let fx = AttestedEnv::new("relay-floor");
-        let cli = parse_cli(&["hipc", "version"]);
+        let cli = parse_cli(&["hippius", "version"]);
 
         // Build a newer manifest (guest_release = 99) alongside fx's manifest (guest_release = 3).
         let mut newer_val: serde_json::Value = serde_json::from_slice(&fx.manifest_bytes).unwrap();

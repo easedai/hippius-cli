@@ -1046,7 +1046,7 @@ fn client_helpers_ndjson_and_http_error_mapping_cover_every_branch() {
         (
             "stat failed: No such file or directory",
             crate::Code::NotFound,
-            "hipc sandbox ls",
+            "hippius sandbox ls",
         ),
         (
             "unlink failed: Directory not empty",
@@ -1062,7 +1062,7 @@ fn client_helpers_ndjson_and_http_error_mapping_cover_every_branch() {
         (
             "open failed: Not a directory",
             crate::Code::Validation,
-            "hipc sandbox ls",
+            "hippius sandbox ls",
         ),
     ] {
         let body = json!({"ok": false, "code": "io_error", "error": detail}).to_string();

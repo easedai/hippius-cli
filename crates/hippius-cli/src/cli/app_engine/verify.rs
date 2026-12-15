@@ -1,4 +1,4 @@
-//! Flags for `hipc compute app-engine verify`, `verify-quote`, `apps verify`, `apps logs`,
+//! Flags for `hippius compute app-engine verify`, `verify-quote`, `apps verify`, `apps logs`,
 //! and `apps push-secrets`.
 
 use std::path::PathBuf;
@@ -53,7 +53,7 @@ pub(crate) struct TrustFlags {
     pub(crate) allow_unknown_kernel: bool,
 }
 
-/// Flags of `hipc compute app-engine verify`.
+/// Flags of `hippius compute app-engine verify`.
 #[derive(Debug, Args)]
 #[command(group(
     clap::ArgGroup::new("expected_compose")
@@ -96,7 +96,7 @@ pub(crate) struct AppVerify {
     pub(crate) trust: TrustFlags,
 }
 
-/// Flags of `hipc compute app-engine verify-quote`.
+/// Flags of `hippius compute app-engine verify-quote`.
 #[derive(Debug, Args)]
 #[command(
     group(
@@ -132,7 +132,7 @@ pub(crate) struct AppVerifyQuote {
     pub(crate) trust: TrustFlags,
 }
 
-/// Flags of `hipc compute app-engine apps verify`.
+/// Flags of `hippius compute app-engine apps verify`.
 #[derive(Debug, Args)]
 #[command(group(
     clap::ArgGroup::new("expected_compose")
@@ -161,7 +161,7 @@ pub(crate) struct AppLiveVerify {
     pub(crate) min_guest_release: Option<u64>,
 }
 
-/// Flags of `hipc compute app-engine apps logs`.
+/// Flags of `hippius compute app-engine apps logs`.
 #[derive(Debug, Args)]
 pub(crate) struct AppLogs {
     #[command(flatten)]
@@ -185,7 +185,7 @@ pub(crate) struct AppLogs {
     pub(crate) min_guest_release: Option<u64>,
 }
 
-/// Flags of `hipc compute app-engine apps push-secrets`.
+/// Flags of `hippius compute app-engine apps push-secrets`.
 #[derive(Debug, Args)]
 pub(crate) struct AppPushSecrets {
     #[command(flatten)]
@@ -297,7 +297,7 @@ mod tests {
 
         assert!(
             Cli::try_parse_from([
-                "hipc",
+                "hippius",
                 "compute",
                 "app-engine",
                 "apps",

@@ -1,4 +1,4 @@
-//! `hipc sandbox exec --receipt-out <PATH>` and `hipc sandbox verify-receipt --receipt-file
+//! `hippius sandbox exec --receipt-out <PATH>` and `hippius sandbox verify-receipt --receipt-file
 //! <PATH>`: mode-`0600` hardware-attested execution receipts (`hippius.sandbox-exec-receipt.v1`)
 //! and offline AMD SEV-SNP + Ed25519 verification (`auth: none`).
 
@@ -19,7 +19,7 @@ use crate::commands::{Input, Printed, local_dry_run, object};
 use crate::context::Context;
 use crate::output;
 
-/// Maximum receipt file size accepted by `hipc sandbox verify-receipt` (`1 MiB`).
+/// Maximum receipt file size accepted by `hippius sandbox verify-receipt` (`1 MiB`).
 const MAX_RECEIPT_BYTES: u64 = 1024 * 1024;
 
 pub(super) fn write_exec_receipt(
@@ -150,7 +150,7 @@ mod tests {
             map_receipt_write_error(NewFileError::Write("full".to_owned())).code(),
             Code::Internal
         );
-        let cli = crate::cli::Cli::try_parse_from(["hipc", "version"]).unwrap();
+        let cli = crate::cli::Cli::try_parse_from(["hippius", "version"]).unwrap();
         let terminal = crate::output::Terminal::detect();
         let ctx = Context::new(
             &cli.global,

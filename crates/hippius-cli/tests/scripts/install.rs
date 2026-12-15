@@ -120,7 +120,7 @@ fn hipc_tarball() -> (Vec<u8>, String) {
     TARBALL
         .get_or_init(|| {
             let dir = TempDir::new();
-            pack(dir.path(), Path::new(env!("CARGO_BIN_EXE_hipc")))
+            pack(dir.path(), Path::new(env!("CARGO_BIN_EXE_hippius")))
         })
         .clone()
 }
@@ -237,7 +237,7 @@ fn the_latest_release_installs_to_local_bin_and_prints_the_path_line() {
     );
     assert!(stderr.contains(&installing), "{stderr}");
     assert!(
-        stderr.contains(&format!("installed hipc {VERSION} to ")),
+        stderr.contains(&format!("installed hippius {VERSION} to ")),
         "{stderr}"
     );
     assert!(
@@ -337,7 +337,7 @@ fn a_home_with_a_trailing_slash_gives_a_clean_install_path() {
     let stderr = text(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     let installed = format!(
-        "installed hipc {VERSION} to {}/hipc\n",
+        "installed hippius {VERSION} to {}/hipc\n",
         machine.install_dir().display()
     );
     assert!(stderr.contains(&installed), "{stderr}");
@@ -425,7 +425,7 @@ fn a_directory_named_hip_in_the_install_dir_is_refused() {
             "{early}: {stderr}"
         );
         assert_eq!(stderr.contains("installing hipc"), !early, "{stderr}");
-        assert!(!stderr.contains("installed hipc"), "{early}: {stderr}");
+        assert!(!stderr.contains("installed hippius"), "{early}: {stderr}");
         // mv would have moved the copy into it under its temporary name.
         assert_eq!(entries(&dir), ["hipc"], "{early}");
         assert_eq!(entries(&dir.join("hipc")), Vec::<String>::new(), "{early}");
@@ -455,7 +455,7 @@ fn a_signal_cleans_up_and_exits_with_its_number() {
 
         let stderr = text(&out.stderr);
         assert_eq!(out.status.code(), Some(code), "{signal}: {stderr}");
-        assert!(!stderr.contains("installed hipc"), "{signal}: {stderr}");
+        assert!(!stderr.contains("installed hippius"), "{signal}: {stderr}");
         assert!(!machine.install_dir().exists(), "{signal}");
         // The downloads were under TMPDIR; the EXIT trap removed them.
         assert_eq!(entries(&machine.tmp()), Vec::<String>::new(), "{signal}");

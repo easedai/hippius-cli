@@ -81,7 +81,7 @@ runs:
         file "target/${TARGET}/release/hipc" | grep -Eq 'statically linked|static-pie linked'
 
     - name: No test seam
-      # A debug build reads HIPC_TEST_POLL_INTERVAL_MS, which the test suite sets to shorten
+      # A debug build reads HIPPIUS_TEST_POLL_INTERVAL_MS, which the test suite sets to shorten
       # every wait (crates/hippius-cli/src/commands/poll.rs). The code that reads it is
       # compiled only with debug assertions, so a release binary that holds the name was
       # built with them on and would honour it. A missing binary fails too (grep exits 2).
@@ -91,9 +91,9 @@ runs:
         TARGET: ${{ inputs.target }}
       run: |
         status=0
-        grep -qF HIPC_TEST_POLL_INTERVAL_MS "target/${TARGET}/release/hipc" || status=$?
+        grep -qF HIPPIUS_TEST_POLL_INTERVAL_MS "target/${TARGET}/release/hipc" || status=$?
         if [ "${status}" -eq 0 ]; then
-          echo "::error::the release binary reads HIPC_TEST_POLL_INTERVAL_MS: it was built with debug assertions"
+          echo "::error::the release binary reads HIPPIUS_TEST_POLL_INTERVAL_MS: it was built with debug assertions"
           exit 1
         fi
         [ "${status}" -eq 1 ]

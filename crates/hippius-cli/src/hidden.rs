@@ -1,9 +1,9 @@
-//! A secret typed at the terminal, read without echo: the token `hipc auth login` asks for
+//! A secret typed at the terminal, read without echo: the token `hippius auth login` asks for
 //! when it runs at a terminal without `--token-file` (tenets 5 and 8).
 //!
-//! The terminal is put in a mode where `hipc` reads each byte as it is typed, with echo and
+//! The terminal is put in a mode where `hippius` reads each byte as it is typed, with echo and
 //! the signal keys off, and is put back as it was before the read returns. With the signal
-//! keys off, Ctrl-C reaches `hipc` as a byte, so the read ends and the terminal is restored,
+//! keys off, Ctrl-C reaches `hippius` as a byte, so the read ends and the terminal is restored,
 //! rather than the process dying with echo still off. A signal sent from elsewhere (`kill`,
 //! a closed terminal) still ends the process with the terminal as it was during the read.
 //!

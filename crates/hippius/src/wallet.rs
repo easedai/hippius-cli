@@ -101,7 +101,7 @@ impl Hotkey {
     pub fn sign_gamma_link(&self, message: &str, nonce: &str) -> Result<String> {
         check_gamma_link(message, nonce, &self.ss58_address).map_err(|why| {
             Error::internal(format!(
-                "the gamma link challenge {why}, so `hipc` signed nothing: a message that is not \
+                "the gamma link challenge {why}, so `hippius` signed nothing: a message that is not \
                  a link challenge for this hotkey could be a payment or a sign-in elsewhere"
             ))
         })?;
@@ -231,7 +231,7 @@ const PHRASE_WORDS: usize = 12;
 
 /// Whether `text` holds what looks like a seed phrase, such as a hotkey's words or an
 /// account's access key: 12 or more words in a row, each on the English BIP-39 list, in any
-/// letter case. `hipc` refuses a command line that does, on every run and before it parses,
+/// letter case. `hippius` refuses a command line that does, on every run and before it parses,
 /// without quoting it ([`phrase_in_argv`]), since an error that repeats it would copy the
 /// words into a log or a transcript.
 pub fn holds_phrase(text: &str) -> bool {
@@ -303,8 +303,8 @@ pub fn holds_checked_phrase(text: &str) -> bool {
 }
 
 /// The refusal of a command line that holds a seed phrase ([`holds_phrase`]): `usage`, with
-/// nothing of the command line in it. `hipc` takes no account access key, and the only input
-/// that takes such words is the hotkey file of `hipc billing gamma hotkeys create`, so the
+/// nothing of the command line in it. `hippius` takes no account access key, and the only input
+/// that takes such words is the hotkey file of `hippius billing gamma hotkeys create`, so the
 /// hint keeps the two apart: an access key put in the hotkey file would link the account's
 /// own key as a hotkey.
 pub fn phrase_in_argv() -> Error {
@@ -312,7 +312,7 @@ pub fn phrase_in_argv() -> Error {
         "the command line holds what looks like a seed phrase, so it is not repeated here; \
          treat the words as exposed to anyone who can read this machine's process list or shell \
          history",
-        "keep seed phrases off the command line: sign in with a console token at `hipc auth \
+        "keep seed phrases off the command line: sign in with a console token at `hippius auth \
          login`, and pass a Bittensor hotkey's words only in the file `--hotkey-file` names",
     )
 }
@@ -445,7 +445,7 @@ mod tests {
     /// phrase on the command line, and one that exists is named by its flag.
     #[test]
     fn a_hotkey_path_that_holds_a_phrase_is_not_quoted() {
-        let dir = std::env::temp_dir().join(format!("hipc-hotkey-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hippius-hotkey-{}", std::process::id()));
         std::fs::DirBuilder::new()
             .mode(0o700)
             .recursive(true)
@@ -685,7 +685,7 @@ mod tests {
         assert_eq!(
             error.hint(),
             Some(
-                "keep seed phrases off the command line: sign in with a console token at `hipc \
+                "keep seed phrases off the command line: sign in with a console token at `hippius \
                  auth login`, and pass a Bittensor hotkey's words only in the file \
                  `--hotkey-file` names"
             )

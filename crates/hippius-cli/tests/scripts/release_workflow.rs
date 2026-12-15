@@ -558,7 +558,7 @@ fn the_release_packs_with_the_package_script() {
     );
 }
 
-/// The action fails a release binary that holds `HIPC_TEST_POLL_INTERVAL_MS`, the test suite's
+/// The action fails a release binary that holds `HIPPIUS_TEST_POLL_INTERVAL_MS`, the test suite's
 /// poll interval, which only a build with debug assertions compiles in. The debug `hipc` this
 /// suite runs holds it, so the check is shown to find the name in a real build; a binary
 /// without it passes, and a missing binary fails. The release profile leaves debug assertions
@@ -571,7 +571,7 @@ fn the_action_refuses_a_release_binary_that_reads_the_test_poll_interval() {
         "No test seam",
     ));
     for (binary, code) in [
-        (Some(env!("CARGO_BIN_EXE_hipc")), 1),
+        (Some(env!("CARGO_BIN_EXE_hippius")), 1),
         (Some("/bin/sh"), 0),
         (None, 1),
     ] {
