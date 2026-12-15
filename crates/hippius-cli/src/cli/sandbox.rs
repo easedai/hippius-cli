@@ -136,7 +136,7 @@ pub(crate) enum Sandbox {
     ///
     /// Every program and every user of this machine can connect to the local port, and its
     /// requests reach the sandbox as yours. An HTTP request whose Host is not localhost,
-    /// 127.0.0.0/8, or [::1], with any port, is answered 403 unless --allow-host names it; a
+    /// 127.0.0.0/8, or ::1, with any port, is answered 403 unless --allow-host names it; a
     /// request with no Host, and bytes that are not HTTP, are relayed.
     #[command(after_help = examples(&[
         "hipc sandbox forward sbx_0123456789abcdef01234567 8080:8000",
