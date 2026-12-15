@@ -9,7 +9,7 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versio
 ### Changed
 
 - The check of support ticket text (`hipc support tickets create` and `reply`, an attachment, and `hipc api` writes under `/api/support/`) also reads the text with its `%XX` and `\uXXXX` escapes decoded once, so an API token or an access key copied from a logged URL or a JSON line is refused with `usage` as the plain one is.
-- The docs install the Python SDK from the release tag (`hippius-cli.git@v0.28.0#subdirectory=sdk/python`) instead of the newest commit, and a test keeps the tag at the version of the release.
+- The docs install the Python SDK from the release tag (`hippius-cli.git@v0.28.0#subdirectory=sdk/python`) and the source install (`--tag v0.28.0`) instead of the newest commit, and a test keeps the tag at the version of the release.
 
 ## [0.28.0] - 2026-12-15
 
