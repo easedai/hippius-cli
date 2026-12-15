@@ -6,6 +6,11 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versio
 
 ## [Unreleased]
 
+### Fixed
+
+- `docs/agents/drive.md` gives the path rules `hipc-drive` 0.3.0 keeps: a file path with a leading `/` is refused with `usage`, `files list` drops a `/` at either end of its directory, and paths are stored in Unicode NFC, so a decomposed name is sent as other bytes than given; it said every leading `/` was refused and did not name NFC ([#182](https://github.com/thenervelab/hippius-cli/issues/182)).
+- `docs/user-journeys.md` says that the browser sign-in (`hipc auth login --web`) and the server-side revoke of `hipc auth logout` run in no tier of `scripts/manual_test.sh`, though the command guard counts `auth login` and `auth logout` as run, and gives the owner's manual check for both ([#154](https://github.com/thenervelab/hippius-cli/issues/154)).
+
 ## [0.27.1] - 2026-12-15
 
 ### Changed
