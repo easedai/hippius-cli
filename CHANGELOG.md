@@ -6,6 +6,10 @@ follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the versio
 
 ## [Unreleased]
 
+### Added
+
+- Daily per-bucket S3 storage usage and cost (`hipc s3 buckets usage [--from <DAY>] [--to <DAY>] [--bucket <BUCKET> | --bucket-id <UUID>] [--limit <1..=1000>] [--page-token <TOKEN> | --all]` and `hippius_s3_buckets` MCP action `"usage"`), reading `GET /api/objectstore/buckets/usage/` with account (`X-Hippius-Account`) and project (`X-Hippius-Project`) scoping, frozen daily metrics on closed UTC days (`final: true`, deleted buckets included), live usage on the current UTC day (`final: false`), and `--dry-run` preview support.
+
 ### Changed
 
 - `hipc sandbox verify-receipt` needs `--expected-owner-pk <HEX>`, the public key of the sandbox owner whose receipt it must be, and exits 2 `usage` without it. A receipt is that owner's signed statement of the command, its exit code, and its input and output digests, and the help now says so and says where to get the key (`owner_ed25519_pk` in `hipc sandbox get`, from the owner). In the SDKs, `expected_owner_pk` (Python) and `expectedOwnerPk` (TypeScript) are required too. A receipt with a field `hipc` does not know is refused with `validation`. Receipts written by 0.25.0 and later verify as before.

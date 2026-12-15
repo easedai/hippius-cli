@@ -690,6 +690,8 @@ storage_checks() {
   expect "buckets envelope" 'has("items") and .next_page_token == null'
   local bucket
   bucket="$(field '.items[0].name')"
+  online "s3 buckets usage" 0 s3 buckets usage --limit 5
+  expect "buckets usage page" 'has("items") and has("next_page_token")'
   # The API documents only a 400 for a bucket the policy read cannot serve, so a missing
   # bucket may answer either.
   online "s3 buckets acl list" 0 s3 buckets acl list
