@@ -45,6 +45,7 @@ pub(crate) enum Sandbox {
         "hippius sandbox create --persistent --template python-3.12 --yes",
         "hippius sandbox create --template python-3.12 --flavor medium --region DE --ttl 900 --yes",
         "hippius sandbox create --template node-22 --env NODE_ENV=production --yes",
+        "hippius sandbox create --template node-22 --env-file app-env.json --yes",
     ]))]
     Create(SandboxCreate),
     /// The account's confidential sandboxes, newest first
@@ -76,7 +77,10 @@ pub(crate) enum Sandbox {
     /// POST /api/compute/sandboxes/<sandbox_id>/tunnel-ticket/ by default, or directly to
     /// https://<wt0_ip>:8443 over the account's enrolled isolated private network with --direct) and
     /// streams NDJSON from POST /v1/exec. Commands, environment variables, and output are
-    /// encrypted end-to-end to the attested guest key.
+    /// encrypted end-to-end to the attested guest key. With HIPPIUS_SANDBOX_ALLOWED_VERITY_ROOTS
+    /// set to one or more comma-separated 64-character lowercase hex digests, every command that
+    /// verifies a sandbox accepts only one whose measured_cmdline names one of them as its
+    /// dm-verity.root; a value that is empty or malformed exits 2 usage.
     ///
     /// By default the words after -- are sent as an executable and argv vector without a shell;
     /// with --shell they are joined by spaces and executed under /bin/bash -lc. With --detach, the
@@ -94,6 +98,7 @@ pub(crate) enum Sandbox {
     #[command(after_help = examples(&[
         "hippius sandbox exec sbx_0123456789abcdef01234567 -- python3 -V",
         "hippius sandbox exec sbx_0123456789abcdef01234567 --detach --cwd /workspace -- python3 -m http.server 8000",
+        "hippius sandbox exec sbx_0123456789abcdef01234567 --env-file app-env.json -- python3 main.py",
         "hippius sandbox exec sbx_0123456789abcdef01234567 --receipt-out exec-receipt.json -- uname -a",
         "hippius sandbox exec sbx_0123456789abcdef01234567 --direct --shell -- uname -a",
     ]))]
@@ -127,24 +132,36 @@ pub(crate) enum Sandbox {
     /// speaks first, such as SSH, MySQL, or SMTP, do not work. A request that cannot be relayed is
     /// answered 502 (504 when it ran out of time) and the forward keeps serving; it ends on an
     /// error every request would meet, such as a refused token or a sandbox that is gone.
-    /// Connections are read concurrently and relayed one at a time.
+    /// Connections are read concurrently and relayed one at a time; each has 60 seconds to send
+    /// its request and 60 to take its answer.
+    ///
+    /// Every program and every user of this machine can connect to the local port, and its
+    /// requests reach the sandbox as yours. An HTTP request whose Host is not localhost,
+    /// 127.0.0.0/8, or ::1, with any port, is answered 403 unless --allow-host names it; a
+    /// request with no Host, and bytes that are not HTTP, are relayed.
     #[command(after_help = examples(&[
         "hippius sandbox forward sbx_0123456789abcdef01234567 8080:8000",
         "hippius sandbox forward sbx_0123456789abcdef01234567 --local-port 8080 --remote-port 8000 --max-connections 1",
+        "hippius sandbox forward sbx_0123456789abcdef01234567 8080:8000 --allow-host app.localhost",
     ]))]
     Forward(SandboxForward),
-    /// Verify a hardware-attested sandbox execution receipt offline without an API token
+    /// Verify offline that a sandbox execution receipt is the statement of the owner you name
     ///
     /// Reads a hippius.sandbox-exec-receipt.v1 JSON file written by hippius sandbox exec
-    /// --receipt-out, verifies the embedded AMD ARK -> ASK -> VCEK certificate chain and ECDSA
-    /// P-384 SEV-SNP attestation report signature (requiring VMPL 0, debug disabled, migration
-    /// agent disabled, and the built-in TCB floor), checks REPORT_DATA binding to
-    /// ratls_spki_sha256 and measured_cmdline binding to owner_public_key_hex and vm_id, and
-    /// verifies the owner's Ed25519 HIPPIUS_SANDBOX_EXEC_RECEIPT_V1 signature over the command and
-    /// I/O SHA-256 digests. Touching no network and needing no login, it exits 0 when valid and 1
-    /// validation on any tamper or mismatch.
+    /// --receipt-out. The receipt is the sandbox owner's statement: the client that ran the command
+    /// signed the command, its exit code, the SHA-256 digests of its input and output, and the time
+    /// with the owner's Ed25519 key, and the sandbox itself signs none of it. So
+    /// --expected-owner-pk names the owner to believe, and verified says that this owner signed
+    /// exactly this receipt.
+    ///
+    /// It also verifies the attestation evidence the receipt carries: the AMD ARK -> ASK -> VCEK
+    /// certificate chain and ECDSA P-384 SEV-SNP report signature (requiring VMPL 0, debug
+    /// disabled, migration agent disabled, and the built-in TCB floor), REPORT_DATA binding to
+    /// ratls_spki_sha256, and the owner key and vm_id named in measured_cmdline. A receipt with a
+    /// field hippius does not know is refused. Touching no network and needing no login, it exits 0
+    /// when valid and 1 validation on any tamper or mismatch.
     #[command(after_help = examples(&[
-        "hippius sandbox verify-receipt --receipt-file receipt.json",
+        "hippius sandbox verify-receipt --receipt-file receipt.json --expected-owner-pk 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     ]))]
     VerifyReceipt(SandboxVerifyReceipt),
     /// Copy a file between the local machine and a ready confidential sandbox over end-to-end RA-TLS
@@ -158,16 +175,18 @@ pub(crate) enum Sandbox {
     /// https://<wt0_ip>:8443 over the account's enrolled isolated private network with --direct).
     ///
     /// Upload (local SRC to sandbox DST): reads a regular local file of at most 512 MiB (never
-    /// following a symbolic link at SRC, while allowing symlinked ancestor directories such as
-    /// /tmp and $TMPDIR on macOS, and refusing the hippius config, sandbox owner key, and AWS CLI
-    /// files even through a symlinked parent directory) and sends 12 MiB chunks to
-    /// POST /v1/files/write (append=false on the first chunk, append=true on subsequent chunks,
-    /// with optional --mode).
+    /// following a symbolic link at SRC, and earlier in the path only the system's own, such as
+    /// /tmp and $TMPDIR on macOS: the refusal of any other names the path it leads to; refusing
+    /// the hippius config, the sandbox owner key, the file --owner-key-file names, and the AWS CLI
+    /// files under any name) and sends 12 MiB chunks to POST /v1/files/write (append=false on the
+    /// first chunk, append=true on subsequent chunks, with optional --mode). A relative SRC starts
+    /// at the working directory, whatever links led there.
     ///
     /// Download (sandbox SRC to local DST): fetches files up to 16 MiB in one call via
     /// POST /v1/files/read, and seamlessly switches to 12 MiB chunked reads up to 512 MiB (after
     /// verifying confinement, no symlink escape, and exact regular-file byte length) into a new
-    /// private local file, refusing to overwrite an existing file or follow a symbolic link. A
+    /// local file of mode 0600, whatever its mode in the sandbox, refusing to overwrite an
+    /// existing file or follow a symbolic link. A
     /// file that grows during a chunked download, such as the log of a running job, is copied as
     /// long as it was when the download started.
     ///
@@ -347,7 +366,7 @@ pub(crate) struct SandboxCreate {
     )]
     pub(crate) ttl: Option<u64>,
     /// Environment variable KEY=VALUE delivered end-to-end encrypted to the attested sandbox via
-    /// POST /v1/secrets over mTLS, repeatable up to 64 entries
+    /// POST /v1/secrets over mTLS, repeatable up to 64 entries; pass a secret with --env-file
     #[arg(
         long = "env",
         value_name = "KEY=VALUE",
@@ -355,6 +374,11 @@ pub(crate) struct SandboxCreate {
         conflicts_with = "no_wait"
     )]
     pub(crate) env: Vec<(String, String)>,
+    /// Mode-0600 JSON object of environment variable names to string values, delivered as --env
+    /// entries are without putting a value on the command line; repeatable, and a name given
+    /// twice, in --env or in a file, is refused
+    #[arg(long, value_name = "PATH", value_parser = env_file, conflicts_with = "no_wait")]
+    pub(crate) env_file: Vec<PathBuf>,
     /// Client idempotency key (1 to 128 visible ASCII characters) sent as Idempotency-Key so a
     /// retried create replays the stored response instead of launching twice
     #[arg(long, value_name = "KEY", value_parser = sandbox_idempotency_key)]
@@ -364,7 +388,7 @@ pub(crate) struct SandboxCreate {
     #[arg(long, value_name = "PATH")]
     pub(crate) owner_key_file: Option<PathBuf>,
     /// Connect directly over this device's enrolled isolated private network (https://<wt0_ip>:8443)
-    /// when delivering --env secrets instead of the default zero-install encrypted L4 byte tunnel
+    /// when delivering --env and --env-file values instead of the default zero-install encrypted L4 byte tunnel
     #[arg(long)]
     pub(crate) direct: bool,
     /// Ask the control plane to mint a short-lived setup key for enrolling this device in the
@@ -447,9 +471,14 @@ pub(crate) struct SandboxExec {
     #[arg(long, value_name = "PATH", value_parser = guest_path)]
     pub(crate) cwd: Option<String>,
     /// Extra environment variable KEY=VALUE sent directly to the sandbox over mTLS for this
-    /// command, repeatable up to 64 entries
+    /// command, repeatable up to 64 entries; pass a secret with --env-file
     #[arg(long = "env", value_name = "KEY=VALUE", value_parser = env_pair)]
     pub(crate) env: Vec<(String, String)>,
+    /// Mode-0600 JSON object of environment variable names to string values, sent as --env entries
+    /// are without putting a value on the command line; repeatable, and a name given twice, in
+    /// --env or in a file, is refused
+    #[arg(long, value_name = "PATH", value_parser = env_file)]
+    pub(crate) env_file: Vec<PathBuf>,
     /// Command timeout in seconds, 1 to 3600 (default 60)
     #[arg(
         long,
@@ -464,7 +493,7 @@ pub(crate) struct SandboxExec {
     /// job_id and pid at once
     #[arg(long, conflicts_with_all = ["timeout", "receipt_out"])]
     pub(crate) detach: bool,
-    /// Write a mode-0600 signed hardware-attested execution receipt JSON file to this new path
+    /// Write a mode-0600 execution receipt, signed with the owner key, to this new JSON file
     #[arg(long, alias = "receipt-file", value_name = "PATH", value_parser = receipt_out_file)]
     pub(crate) receipt_out: Option<PathBuf>,
     /// Connect directly over this device's enrolled isolated private network (https://<wt0_ip>:8443)
@@ -607,6 +636,10 @@ pub(crate) struct SandboxForward {
         value_parser = clap::value_parser!(u64).range(1..=1_000_000)
     )]
     pub(crate) max_connections: Option<u64>,
+    /// Also relay HTTP requests whose Host is this name, with any port, such as app.localhost;
+    /// repeatable
+    #[arg(long, value_name = "HOST", value_parser = host_name)]
+    pub(crate) allow_host: Vec<String>,
     /// Connect directly over this device's enrolled isolated private network (https://<wt0_ip>:8443)
     /// instead of the default zero-install encrypted L4 byte tunnel
     #[arg(long)]
@@ -626,10 +659,11 @@ pub(crate) struct SandboxVerifyReceipt {
     /// hex digest
     #[arg(long, value_name = "HEX", value_parser = hex48_lower)]
     pub(crate) expected_measurement: Option<String>,
-    /// Require the receipt signer and measured_cmdline owner public key to match this 64-character
-    /// lowercase hex Ed25519 public key
+    /// The Ed25519 public key of the sandbox owner whose receipt this must be, as 64 lowercase hex
+    /// characters: get it from that owner (owner_ed25519_pk in hippius sandbox get), not from the
+    /// receipt
     #[arg(long, value_name = "HEX", value_parser = hex32_lower)]
-    pub(crate) expected_owner_pk: Option<String>,
+    pub(crate) expected_owner_pk: String,
 }
 
 /// Arguments and flags of `hippius sandbox cp`.
@@ -891,7 +925,7 @@ pub(crate) fn env_pair(raw: &str) -> Result<(String, String), String> {
     let Some((key, value)) = raw.split_once('=') else {
         return Err("an environment entry is `KEY=VALUE`, such as `PYTHONUNBUFFERED=1`".to_owned());
     };
-    if !is_env_key(key) {
+    if !hippius::is_env_name(key) {
         return Err(
             "an environment variable name is 1 to 128 ASCII letters, digits, and `_`, not \
              starting with a digit"
@@ -904,14 +938,36 @@ pub(crate) fn env_pair(raw: &str) -> Result<(String, String), String> {
     Ok((key.to_owned(), value.to_owned()))
 }
 
-fn is_env_key(key: &str) -> bool {
-    let mut bytes = key.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    key.len() <= 128
-        && (first.is_ascii_alphabetic() || first == b'_')
-        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+/// The file `--env-file` names. `-` is refused with its own reason: stdin cannot be held to the
+/// checks of a private file.
+fn env_file(raw: &str) -> Result<PathBuf, String> {
+    if raw == "-" {
+        return Err(
+            "the environment is read only from a private file, never from stdin: name a file of \
+             mode 0600"
+                .to_owned(),
+        );
+    }
+    Ok(PathBuf::from(raw))
+}
+
+/// Parses the host of an HTTP `Host` header without its port: a name, an IPv4 address, or an IPv6
+/// address with or without brackets. Returns it lowercase, and an IPv6 address in brackets.
+fn host_name(raw: &str) -> Result<String, String> {
+    let bare = raw.strip_prefix('[').and_then(|v6| v6.strip_suffix(']'));
+    if let Ok(v6) = bare.unwrap_or(raw).parse::<std::net::Ipv6Addr>() {
+        return Ok(format!("[{v6}]"));
+    }
+    let of_a_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_');
+    if (1..=253).contains(&raw.len()) && raw.bytes().all(of_a_name) {
+        Ok(raw.to_ascii_lowercase())
+    } else {
+        Err(
+            "a host is a name or an IP address without a scheme or a port, such as \
+             `app.localhost`; every port of it is allowed"
+                .to_owned(),
+        )
+    }
 }
 
 /// Validates and POSIX-normalizes an absolute path inside a sandbox (`1..=1024` characters,
@@ -1024,6 +1080,28 @@ mod tests {
             let err = env_pair(bad).unwrap_err();
             assert!(!err.contains("secret_val"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn env_file_refuses_stdin_and_host_name_takes_a_host_without_a_port() {
+        assert_eq!(env_file("env.json").unwrap(), PathBuf::from("env.json"));
+        assert!(env_file("-").unwrap_err().contains("never from stdin"));
+
+        for (raw, host) in [
+            ("App.LocalHost", "app.localhost"),
+            ("192.0.2.7", "192.0.2.7"),
+            ("2001:DB8::1", "[2001:db8::1]"),
+            ("[2001:db8::1]", "[2001:db8::1]"),
+        ] {
+            assert_eq!(host_name(raw).unwrap(), host);
+        }
+        for bad in ["", "app:8080", "http://app", "*.test", "a b", "[app]"] {
+            assert!(
+                host_name(bad).unwrap_err().contains("without a scheme"),
+                "{bad}"
+            );
+        }
+        assert!(host_name(&"a".repeat(254)).is_err());
     }
 
     #[test]

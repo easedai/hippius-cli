@@ -4,17 +4,17 @@
 use std::time::Instant;
 
 use hippius::app_verify::{
-    CertExtension, Channel, ExpectedCompose, LogsQuery, NonceSource, OwnerKey, RaTlsChannel,
-    SpkiSource, VerifyInput, builtin_kernel_table, draw_nonce, fetch_ratls_evidence, grammar,
-    quote, verify,
+    CertExtension, ChainTime, Channel, ExpectedCompose, LogsQuery, NonceSource, OwnerKey,
+    RaTlsChannel, SpkiSource, VerifyInput, builtin_kernel_table, draw_nonce, fetch_ratls_evidence,
+    grammar, quote, verify,
 };
 use hippius::routes::compute;
 use hippius::{Error, Failure, Result, phrase, sha256_hex, view_of};
 use serde_json::json;
 
 use super::dry_run::{EvidenceAt, OwnerCalls, RelayPlan, relay_dry_run};
-use super::relay::{RelayConfig, RelayWarm, app_request, owner_http_error};
-use super::verdict::require_channel_bound_app;
+use super::relay::{RelayConfig, RelayWarm, app_request, owner_http_error, public_ip};
+use super::verdict::{require_channel_bound_app, warn_if_floor_is_behind};
 use super::verify::transport_err;
 use super::{APPS_LIST_COMMAND, Compose, read_compose, unavailable_hint};
 use crate::cli::AppLogs;
@@ -120,7 +120,6 @@ pub(super) fn logs_with(ctx: &Context<'_>, args: &AppLogs, cfg: &RelayConfig) ->
         let plan = RelayPlan {
             vm_id,
             index_first: false,
-            reads_floor: args.min_guest_release.is_none(),
             warms_latest: true,
             evidence_at: EvidenceAt::Tls,
             owner: OwnerCalls::Logs(&target),
@@ -133,7 +132,7 @@ pub(super) fn logs_with(ctx: &Context<'_>, args: &AppLogs, cfg: &RelayConfig) ->
         .and_then(|r| r.document())
         .map_err(unavailable_hint)?;
     let app: compute::App = view_of(&app_doc);
-    let Some(ip) = app.public_ip.as_deref().filter(|s| !s.is_empty()) else {
+    let Some(ip) = public_ip(&app)? else {
         return Err(Error::new(
             Failure::Conflict,
             format!("the app `{vm_id}` has no `public_ip` yet"),
@@ -148,9 +147,10 @@ pub(super) fn logs_with(ctx: &Context<'_>, args: &AppLogs, cfg: &RelayConfig) ->
     warm.warm_latest(ctx, &client)?;
 
     let nonce = draw_nonce().map_err(Error::internal)?;
+    let chain_time = ChainTime::live_now().map_err(Error::internal)?;
     let deadline = Instant::now() + ctx.request_timeout();
     let (fetch, kept) = fetch_ratls_evidence(
-        ip,
+        &ip.to_string(),
         cfg.evidence_port,
         cfg.evidence_port,
         &nonce,
@@ -182,6 +182,7 @@ pub(super) fn logs_with(ctx: &Context<'_>, args: &AppLogs, cfg: &RelayConfig) ->
         ovmf_images: &warmed.ovmf_images,
         fetched_vceks: &warmed.fetched_vceks,
         roots: &cfg.roots,
+        chain_time,
         kernel_table: &kernel_table,
         kernel_table_sha256: &kernel_sha,
         allow_unknown_kernel: false,
@@ -192,6 +193,7 @@ pub(super) fn logs_with(ctx: &Context<'_>, args: &AppLogs, cfg: &RelayConfig) ->
         drop(session);
         return Err(err);
     }
+    warn_if_floor_is_behind(ctx, &verdict, &min_guest_release);
 
     session.set_deadline(Instant::now() + ctx.request_timeout());
     let spki_hex = sha256_hex(&fetch.spki_der);
@@ -242,10 +244,12 @@ mod tests {
     use hippius::Code;
 
     use super::super::test_support::{
-        AttestedEnv, TlsMock, extract_nonce, hex_of, parse_cli, start_relay_api, with_ctx,
+        AttestedEnv, EXPIRED_VCEK_B64, TlsMock, b64_decode, extract_nonce, hex_of, parse_cli,
+        start_relay_api, with_ctx,
     };
+    use super::super::verify::apps_verify_with;
     use super::*;
-    use crate::cli::{AppTarget, ComposeFile, VmId};
+    use crate::cli::{AppLiveVerify, AppTarget, ComposeFile, VmId};
     use crate::spec::Asks;
 
     fn mk_logs(fx: &AttestedEnv, vm: &str, since: Option<u64>, tail: Option<u32>) -> AppLogs {
@@ -317,11 +321,11 @@ mod tests {
         };
         with_ctx(&dry_cli.global, Mode::Json, Asks::Never, |ctx| {
             assert!(logs_with(ctx, &args, &cfg).is_ok());
-            // Issue 144: with `--min-guest-release`, only the newest manifest is read first.
-            let newest = "<the newest indexed manifest's SHA-256>";
+            // With `--min-guest-release` every indexed manifest is read too, for the warning.
+            let every = "<each indexed manifest's SHA-256>";
             let doc = logs_with(ctx, &pinned, &cfg).unwrap();
             assert!(
-                matches!(&doc, Printed::Document(d) if d["requests"][3]["url"].as_str().unwrap().contains(newest))
+                matches!(&doc, Printed::Document(d) if d["requests"][3]["url"].as_str().unwrap().contains(every))
             );
         });
         with_ctx(&cli.global, Mode::Json, Asks::Never, |ctx| {
@@ -356,6 +360,49 @@ mod tests {
                 assert!(
                     matches!(logs_with(ctx, &args, &cfg).unwrap(), Printed::Raw(b) if b == expected)
                 );
+            }
+        });
+    }
+
+    /// The commands that reach a live VM check the certificates against this machine's clock.
+    #[test]
+    fn a_live_vm_with_an_expired_certificate_is_refused_with_the_date_as_the_reason() {
+        let mut fx = AttestedEnv::new("live-dates");
+        fx.vcek_der = b64_decode(EXPIRED_VCEK_B64);
+        let fx = Arc::new(fx);
+        let fx_tls = Arc::clone(&fx);
+        let tls = TlsMock::start(
+            &fx.ratls_cert_pem,
+            &fx.ratls_key_pem,
+            Arc::new(move |_, _, target, _| {
+                let nonce = extract_nonce(target);
+                Some((200, fx_tls.ratls_evidence(&nonce, "running", true)))
+            }),
+        );
+        let api = start_relay_api(
+            &fx,
+            Arc::new(|| br#"{"vm_id":"vm-1a2b","public_ip":"127.0.0.1"}"#.to_vec()),
+        );
+        let cfg = fx.relay_cfg(&api.url(), tls.port());
+        let live = AppLiveVerify {
+            target: AppTarget {
+                vm_id: VmId::parse("vm-1a2b").unwrap(),
+            },
+            compose_file: Some(fx.compose_path.clone()),
+            compose_sha256: None,
+            trust_api_compose: false,
+            min_guest_release: None,
+        };
+        let cli = parse_cli(&["hippius", "version"]);
+        with_ctx(&cli.global, Mode::Json, Asks::Never, |ctx| {
+            for refused in [
+                logs_with(ctx, &mk_logs(&fx, "vm-1a2b", None, None), &cfg).unwrap_err(),
+                apps_verify_with(ctx, &live, &cfg, None).unwrap_err(),
+            ] {
+                assert_eq!(refused.code(), Code::Validation);
+                let message = refused.message();
+                assert!(message.contains("VCEK certificate"), "{message}");
+                assert!(message.contains("clock"), "{message}");
             }
         });
     }

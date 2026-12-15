@@ -58,7 +58,7 @@ pub(crate) enum Unsafe {
 }
 
 impl Unsafe {
-    fn why(self) -> &'static str {
+    pub(crate) fn why(self) -> &'static str {
         match self {
             Self::Foreign => "belongs to another user",
             Self::Writable => "can be written by other users",

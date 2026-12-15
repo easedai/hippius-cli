@@ -91,6 +91,14 @@ export function compareSemver(a, b) {
 }
 
 /**
+ * Whether an install switch is on: any value but empty, `0`, `false`, `no`, and `off`, as in
+ * `scripts/install.sh`.
+ */
+export function isTurnedOn(value) {
+  return !/^(|0|false|no|off)$/i.test(value ?? "");
+}
+
+/**
  * Map `(process.platform, process.arch)` to a `hippius` release target triple.
  * @param {string} platform
  * @param {string} arch
@@ -481,7 +489,8 @@ export async function bootstrapCli(opts = {}) {
     await download(`${baseUrl}/SHA256SUMS`, sumsPath, { maxBytes: MAX_METADATA_BYTES });
     await download(`${baseUrl}/${tarballName}`, tarballPath, { maxBytes: MAX_TARBALL_BYTES });
 
-    const requireCosign = env.HIPPIUS_INSTALL_REQUIRE_COSIGN === "1";
+    const requireCosign =
+      isTurnedOn(env.HIPPIUS_INSTALL_REQUIRE_COSIGN) || isTurnedOn(env.HIPPIUS_INSTALL_REQUIRE_SIGNATURE);
     const skipSignature = env.HIPPIUS_INSTALL_SKIP_SIGNATURE === "1";
     if (requireCosign && skipSignature) {
       throw new Error(

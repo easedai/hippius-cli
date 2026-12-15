@@ -14,9 +14,10 @@
 # HIPPIUS_INSTALL_DIR, default ~/.local/bin. It never needs root and never edits a shell profile.
 #
 # HIPPIUS_INSTALL_REQUIRE_COSIGN=1 (or HIPPIUS_INSTALL_REQUIRE_SIGNATURE=1) requires cosign 3.0 or
-# later on PATH and refuses to install without verifying the Sigstore bundle.
-# HIPPIUS_INSTALL_SKIP_SIGNATURE=1 opts out of the cosign signature check explicitly when neither
-# require variable is set.
+# later on PATH and refuses to install without verifying the Sigstore bundle. Any value but an
+# empty one, 0, false, no, or off counts as set.
+# HIPPIUS_INSTALL_SKIP_SIGNATURE=1 opts out of the cosign signature check explicitly, with a
+# warning, when neither require variable is set.
 #
 # HIPPIUS_INSTALL_BASE_URL replaces https://github.com/<repo>/releases, but only when
 # HIPPIUS_INSTALL_ALLOW_BASE_URL=1 is set too, so a value inherited from the environment cannot
@@ -269,6 +270,15 @@ verify_hash() {
     die "$asset does not match SHA256SUMS (expected $expected, got $actual); nothing was installed"
 }
 
+# Whether the value $1 of a require variable turns it on: anything but an empty value, 0,
+# false, no, or off, in any letter case.
+turned_on() {
+  case "$1" in
+  '' | 0 | [Ff][Aa][Ll][Ss][Ee] | [Nn][Oo] | [Oo][Ff][Ff]) return 1 ;;
+  *) return 0 ;;
+  esac
+}
+
 # Checks the signature of SHA256SUMS ($1) of release tag $2 with cosign (>= 3.0) when cosign is
 # on PATH. When cosign is not installed, fails if HIPPIUS_INSTALL_REQUIRE_COSIGN=1 (or
 # HIPPIUS_INSTALL_REQUIRE_SIGNATURE=1) is set, and otherwise warns on stderr and proceeds with
@@ -278,11 +288,12 @@ verify_hash() {
 verify_signature() {
   url="$hippius_base/download/$2/$hippius_bundle"
   require_sig=
-  if [ "${HIPPIUS_INSTALL_REQUIRE_COSIGN:-}" = 1 ] || [ "${HIPPIUS_INSTALL_REQUIRE_SIGNATURE:-}" = 1 ]; then
+  if turned_on "${HIPPIUS_INSTALL_REQUIRE_COSIGN:-}" ||
+    turned_on "${HIPPIUS_INSTALL_REQUIRE_SIGNATURE:-}"; then
     require_sig=1
   fi
   if [ "${HIPPIUS_INSTALL_SKIP_SIGNATURE:-}" = 1 ] && [ -z "$require_sig" ]; then
-    say "note: signature not checked: HIPPIUS_INSTALL_SKIP_SIGNATURE=1 is set"
+    say "warning: signature not checked: HIPPIUS_INSTALL_SKIP_SIGNATURE=1 is set"
     return
   fi
   if ! command -v cosign >/dev/null 2>&1; then

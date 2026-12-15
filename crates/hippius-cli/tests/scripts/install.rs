@@ -794,6 +794,27 @@ fn a_missing_cosign_warns_and_verifies_sha256_by_default_unless_required() {
         assert!(!machine.install_dir().exists(), "{require_var}");
     }
 
+    // Any value that does not turn it off counts, and HIPPIUS_INSTALL_SKIP_SIGNATURE does not
+    // override it.
+    for value in ["true", "yes", "on", "2", " ", "Enforce"] {
+        let out = machine
+            .installer(&base, &["1.0.0"])
+            .env("HIPPIUS_INSTALL_REQUIRE_SIGNATURE", value)
+            .env("HIPPIUS_INSTALL_SKIP_SIGNATURE", "1")
+            .output()
+            .expect("run the installer");
+        assert_eq!(out.status.code(), Some(1), "{value:?}");
+        assert!(!machine.install_dir().exists(), "{value:?}");
+    }
+    for value in ["", "0", "false", "NO", "Off"] {
+        let out = machine
+            .installer(&base, &["1.0.0"])
+            .env("HIPPIUS_INSTALL_REQUIRE_COSIGN", value)
+            .output()
+            .expect("run the installer");
+        assert!(out.status.success(), "{value:?}: {}", text(&out.stderr));
+    }
+
     // Default (no env var): emits warning on stderr and verifies SHA256SUMS over HTTPS.
     let out = machine
         .installer(&base, &["1.0.0"])
@@ -811,9 +832,9 @@ fn a_missing_cosign_warns_and_verifies_sha256_by_default_unless_required() {
     );
     assert!(machine.install_dir().join("hippius").exists());
 
-    // Explicit HIPPIUS_INSTALL_SKIP_SIGNATURE=1 opts out with a clear note, even if an older or
-    // broken cosign is on PATH; HIPPIUS_INSTALL_REQUIRE_COSIGN=1 /
-    // HIPPIUS_INSTALL_REQUIRE_SIGNATURE=1 still overrides it.
+    // Explicit HIPPIUS_INSTALL_SKIP_SIGNATURE=1 opts out with a warning, even if an older or
+    // broken cosign is on PATH; HIPPIUS_INSTALL_REQUIRE_COSIGN=1 / HIPPIUS_INSTALL_REQUIRE_SIGNATURE=1
+    // still overrides it.
     let out = machine
         .installer(&base, &["1.0.0"])
         .env("HIPPIUS_INSTALL_SKIP_SIGNATURE", "1")
@@ -822,7 +843,7 @@ fn a_missing_cosign_warns_and_verifies_sha256_by_default_unless_required() {
     let stderr = text(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     assert!(
-        stderr.contains("note: signature not checked: HIPPIUS_INSTALL_SKIP_SIGNATURE=1 is set"),
+        stderr.contains("warning: signature not checked: HIPPIUS_INSTALL_SKIP_SIGNATURE=1 is set"),
         "{stderr}"
     );
 

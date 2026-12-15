@@ -7,7 +7,8 @@
 //! most 4 MiB), relayed through one `/v1/exec` call that runs [`FORWARD_GUEST_RELAY_SH`] in the
 //! guest, and the response the guest service writes before it closes (at most 16 MiB) is written
 //! back. A WebSocket or other `Upgrade`, a protocol whose server speaks first, and a second round
-//! trip on one connection cannot be carried.
+//! trip on one connection cannot be carried. An HTTP request is relayed only when its `Host` is a
+//! loopback name or one `--allow-host` gives ([`host_allowed`]).
 //!
 //! Threads: one acceptor thread takes connections off the listener and starts one reader thread
 //! per connection, so a client that connects and sends nothing holds only its own reader. Each
@@ -18,12 +19,12 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hippius::app_verify::{TrustRoots, to_b64};
 use hippius::sandbox::{AgentExecRequest, AgentExecResult};
@@ -46,6 +47,10 @@ const MAX_FORWARD_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 /// any head a browser or HTTP client sends).
 const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;
 
+/// The error kind of a request head larger than [`MAX_HTTP_HEAD_BYTES`], answered `431`. Every
+/// other refused request is `InvalidData`, answered `400`.
+const HEAD_TOO_LARGE: io::ErrorKind = io::ErrorKind::FileTooLarge;
+
 /// The guest relay's `timeout_s` on `/v1/exec`, in seconds: how long the guest service may take to
 /// answer one request (arbitrary).
 const FORWARD_RELAY_TIMEOUT_SECS: u64 = 60;
@@ -58,9 +63,15 @@ const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(10);
 /// (arbitrary: a loopback client writes one request in one burst).
 const RAW_IDLE_TIMEOUT: Duration = Duration::from_millis(40);
 
-/// How long writing an answer to a local client may block (arbitrary). The answers are written by
-/// the one relaying thread, so a client that stops reading must not hold the others back.
-const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one connection may take to send its whole request (arbitrary: a loopback client sends
+/// the 4 MiB limit in well under a second). It bounds how long a connection holds its place among
+/// the [`MAX_PENDING_CONNECTIONS`], however slowly its bytes arrive.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
+
+/// How long one connection may take to read its whole answer (arbitrary: 16 MiB at 2.3 Mbit/s).
+/// The answers are written by the one relaying thread, so a client that reads slowly or stops
+/// must not hold the others back.
+const ANSWER_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Connections read or waiting to be relayed at once (arbitrary: a browser opens at most six per
 /// host, so this leaves room for several tabs). One more answers `503`.
@@ -206,6 +217,7 @@ pub(super) fn run_with_connect(
             &mut relay,
             &target,
             (args.max_connections, MAX_PENDING_CONNECTIONS),
+            &args.allow_host,
         )
     })?;
     Ok(Printed::Document(json!({
@@ -322,6 +334,7 @@ fn forward_loop(
     relay: &mut Relay<'_>,
     target: &str,
     (max_connections, max_pending): (Option<u64>, usize),
+    allow_host: &[String],
 ) -> Result<u64> {
     let acceptor = listener.try_clone().map_err(map_forward_io_err)?;
     let wake_addr = listener.local_addr().map_err(map_forward_io_err)?;
@@ -337,7 +350,7 @@ fn forward_loop(
         let gate = Arc::clone(&gate);
         thread::spawn(move || accept_connections(&acceptor, &gate, &tx))
     };
-    let served = relay_connections(&rx, &gate, relay, target, max_connections);
+    let served = relay_connections(&rx, &gate, relay, target, (max_connections, allow_host));
     // The acceptor reads `stop` after its next `accept`, which this connection completes; the
     // listener is bound to a loopback address, so it can always be dialled. `SeqCst` pairs with
     // the acceptor's load.
@@ -390,7 +403,7 @@ fn relay_connections(
     gate: &Gate,
     relay: &mut Relay<'_>,
     target: &str,
-    max_connections: Option<u64>,
+    (max_connections, allow_host): (Option<u64>, &[String]),
 ) -> Result<u64> {
     let mut served = 0_u64;
     while max_connections.is_none_or(|cap| served < cap) {
@@ -402,10 +415,14 @@ fn relay_connections(
             Inbound::AcceptFailed(err) => return Err(map_forward_io_err(err)),
         };
         gate.release();
-        // A failure only makes a stalled client's write fail sooner (macOS refuses the timeout on
-        // a socket its peer reset, which then needs none).
-        drop(sock.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT)));
         match request {
+            Ok((bytes, true)) if !host_allowed(&bytes, allow_host) => write_http_error(
+                &mut sock,
+                403,
+                "Forbidden",
+                "the Host of this request is not a loopback name; pass `--allow-host <host>` to \
+                 `hippius sandbox forward` to relay it",
+            ),
             Ok((bytes, true)) if requests_upgrade(&bytes) => write_http_error(
                 &mut sock,
                 501,
@@ -421,11 +438,17 @@ fn relay_connections(
                     keep_serving(err)?;
                 }
             }
+            Err(err) if err.kind() == HEAD_TOO_LARGE => write_http_error(
+                &mut sock,
+                431,
+                "Request Header Fields Too Large",
+                "the forwarded HTTP request head is larger than 64 KiB",
+            ),
             Err(err) if err.kind() == io::ErrorKind::InvalidData => write_http_error(
                 &mut sock,
                 400,
                 "Bad Request",
-                "invalid or oversized forwarded HTTP request (4 MiB limit, 64 KiB head)",
+                "invalid or oversized forwarded HTTP request (4 MiB limit)",
             ),
             Ok(_) | Err(_) => {}
         }
@@ -456,7 +479,7 @@ fn answer(
         // What the service wrote is passed on even when the relay ran out of time, as from a
         // service that answers but keeps its connection open.
         Ok(res) if !res.truncated && !res.stdout.is_empty() => {
-            drop(sock.write_all(&res.stdout));
+            write_answer(sock, &res.stdout, ANSWER_DEADLINE);
             None
         }
         Ok(res) if res.timed_out => Some((504, "Gateway Timeout", "did not answer in time")),
@@ -485,19 +508,66 @@ fn answer(
 /// `h2c` alone is relayed: the request says `Connection: close` and not `Connection: Upgrade`, so
 /// the service answers it in HTTP/1.1.
 fn requests_upgrade(request: &[u8]) -> bool {
+    request_headers(request).any(|(key, value)| {
+        key.eq_ignore_ascii_case("upgrade") && !value.eq_ignore_ascii_case("h2c")
+    })
+}
+
+/// Whether every `Host` of an HTTP/1.x request is, whatever its port, a name of this machine's
+/// loopback interface (`localhost`, `127.0.0.0/8`, `[::1]`) or one of `allowed`, the lowercase
+/// `--allow-host` names. A request without a `Host` passes.
+fn host_allowed(request: &[u8], allowed: &[String]) -> bool {
+    request_headers(request)
+        .filter(|(key, _)| key.eq_ignore_ascii_case("host"))
+        .all(|(_, value)| {
+            let name = match value.rsplit_once(':') {
+                Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => name,
+                _ => &value,
+            };
+            let name = name.to_ascii_lowercase();
+            let v6 = name.strip_prefix('[').and_then(|v6| v6.strip_suffix(']'));
+            let loopback = v6
+                .unwrap_or(&name)
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback() && ip.is_ipv6() == v6.is_some());
+            name == "localhost" || loopback || allowed.contains(&name)
+        })
+}
+
+/// The header lines of an HTTP/1.x request, each a trimmed name and value. A line also ends at a
+/// bare LF, which many services accept. Bytes that are not UTF-8 are replaced.
+fn request_headers(request: &[u8]) -> impl Iterator<Item = (String, String)> {
     let head_end = request
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .unwrap_or(request.len());
-    String::from_utf8_lossy(&request[..head_end])
-        .split("\r\n")
+    request[..head_end]
+        .split(|&b| b == b'\n')
         .skip(1)
-        .any(|line| {
-            line.split_once(':').is_some_and(|(key, value)| {
-                key.trim().eq_ignore_ascii_case("upgrade")
-                    && !value.trim().eq_ignore_ascii_case("h2c")
-            })
+        .filter_map(|line| {
+            let line = String::from_utf8_lossy(line);
+            let (key, value) = line.split_once(':')?;
+            Some((key.trim().to_owned(), value.trim().to_owned()))
         })
+}
+
+/// Writes `bytes` to a local client, giving up when it has not taken them all by `deadline`.
+fn write_answer(sock: &mut TcpStream, mut bytes: &[u8], deadline: Duration) {
+    let start = Instant::now();
+    while !bytes.is_empty() {
+        let left = deadline.saturating_sub(start.elapsed());
+        // A zero timeout is refused, which ends the write. macOS also refuses one on a socket its
+        // peer reset, whose write would fail too.
+        let written = sock
+            .set_write_timeout(Some(left))
+            .and_then(|()| sock.write(bytes));
+        match written {
+            Ok(n) if n > 0 => bytes = &bytes[n..],
+            // A stopped and continued process gets this on a socket with a timeout (Linux).
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            _ => return,
+        }
+    }
 }
 
 fn write_http_error(sock: &mut TcpStream, code: u16, reason: &str, detail: &str) {
@@ -507,29 +577,40 @@ fn write_http_error(sock: &mut TcpStream, code: u16, reason: &str, detail: &str)
          Connection: close\r\n\r\n{body}",
         body.len()
     );
-    drop(sock.write_all(head.as_bytes()));
+    write_answer(sock, head.as_bytes(), ANSWER_DEADLINE);
 }
 
 /// Reads one inbound HTTP/1.x request (framing on `\r\n\r\n` + `Content-Length` / chunked
 /// terminator and normalizing `Connection: close`) or raw TCP payload up to `4 MiB`.
 fn read_inbound_request(sock: &mut TcpStream) -> io::Result<(Vec<u8>, bool)> {
-    read_inbound_request_with_limit(sock, MAX_FORWARD_REQUEST_BYTES, FIRST_BYTE_TIMEOUT)
+    read_inbound_request_with_limit(
+        sock,
+        MAX_FORWARD_REQUEST_BYTES,
+        (FIRST_BYTE_TIMEOUT, REQUEST_DEADLINE),
+    )
 }
 
 /// Reads one request. Bytes that may still become an HTTP request head keep `initial_timeout`
 /// between reads, so a head split across slow segments is read whole; other bytes switch to
-/// [`RAW_IDLE_TIMEOUT`], after which the request is taken as complete.
+/// [`RAW_IDLE_TIMEOUT`], after which the request is taken as complete. A request that has not ended
+/// `deadline` after the call fails with [`io::ErrorKind::TimedOut`].
 fn read_inbound_request_with_limit(
     sock: &mut TcpStream,
     max_bytes: usize,
-    initial_timeout: Duration,
+    (initial_timeout, deadline): (Duration, Duration),
 ) -> io::Result<(Vec<u8>, bool)> {
-    sock.set_read_timeout(Some(initial_timeout))?;
+    let start = Instant::now();
+    let mut pause = initial_timeout;
     let mut buf = Vec::new();
     let mut tmp = [0_u8; 8192];
     let mut http_plan: Option<(usize, HttpBodyPlan)> = None;
 
     loop {
+        let left = deadline.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        sock.set_read_timeout(Some(pause.min(left)))?;
         match sock.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
@@ -570,17 +651,15 @@ fn read_inbound_request_with_limit(
                     }
                 } else if may_be_http_head(&buf) {
                     if buf.len() > MAX_HTTP_HEAD_BYTES {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "HTTP request head exceeds 64 KiB",
-                        ));
+                        return Err(HEAD_TOO_LARGE.into());
                     }
                 } else {
                     // For raw non-HTTP TCP clients that keep the socket open after sending a
                     // frame, switch to a short read window once bytes have arrived.
-                    sock.set_read_timeout(Some(RAW_IDLE_TIMEOUT))?;
+                    pause = RAW_IDLE_TIMEOUT;
                 }
             }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) if is_raw_idle_eof(&err, !buf.is_empty(), may_be_http(&buf, http_plan)) => {
                 break;
             }
@@ -596,13 +675,16 @@ fn may_be_http(buf: &[u8], http_plan: Option<(usize, HttpBodyPlan)>) -> bool {
 
 /// Whether `buf`, the first bytes of a connection with no complete head yet, may still become an
 /// HTTP/1.x request head: its first line looks like a request line, or, before the line ends, it
-/// starts with an uppercase method and a space.
+/// starts with a method and a space, and with a `/` after it unless the method is uppercase.
 fn may_be_http_head(buf: &[u8]) -> bool {
     if let Some(line_end) = buf.windows(2).position(|w| w == b"\r\n") {
         return looks_like_http_request(&buf[..line_end]);
     }
-    let method_len = buf.iter().take_while(|b| b.is_ascii_uppercase()).count();
-    method_len > 0 && buf.get(method_len) == Some(&b' ')
+    let method_len = buf.iter().take_while(|&&b| is_token_byte(b)).count();
+    let uppercase = buf[..method_len].iter().all(u8::is_ascii_uppercase);
+    method_len > 0
+        && buf.get(method_len) == Some(&b' ')
+        && (uppercase || buf.get(method_len + 1) == Some(&b'/'))
 }
 
 fn is_raw_idle_eof(err: &io::Error, has_bytes: bool, is_http: bool) -> bool {
@@ -620,23 +702,24 @@ enum HttpBodyPlan {
     Chunked,
 }
 
+/// Whether the first line of `head` is an HTTP/1.x request line: a method, which can be any token
+/// in any case, a target, and the version. What the other lines hold does not count.
 fn looks_like_http_request(head: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(head) else {
+    let line = head.split(|&b| b == b'\r' || b == b'\n').next();
+    let parts: Vec<&[u8]> = line.unwrap_or_default().split(|&b| b == b' ').collect();
+    let [method, _, .., proto] = parts.as_slice() else {
         return false;
     };
-    let first = text.lines().next().unwrap_or_default();
-    let mut parts = first.split(' ');
-    let (Some(method), Some(_target), Some(proto)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    !method.is_empty()
-        && method.bytes().all(|b| b.is_ascii_uppercase())
-        && proto.starts_with("HTTP/1.")
+    !method.is_empty() && method.iter().all(|&b| is_token_byte(b)) && proto.starts_with(b"HTTP/1.")
+}
+
+/// Whether `b` may stand in an HTTP token, such as a method (RFC 9110, section 5.6.2).
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
 fn parse_http_body_plan(head: &[u8]) -> io::Result<HttpBodyPlan> {
-    let text = std::str::from_utf8(head).unwrap_or_default();
+    let text = String::from_utf8_lossy(head);
     let mut seen_chunked = false;
     let mut content_len: Option<usize> = None;
     for line in text.split("\r\n").skip(1) {
@@ -663,9 +746,13 @@ fn parse_http_body_plan(head: &[u8]) -> io::Result<HttpBodyPlan> {
             }
             seen_chunked = true;
         } else if key.eq_ignore_ascii_case("content-length") {
-            let len: usize = val.parse().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length")
-            })?;
+            // `parse` alone takes a leading `+`.
+            let len = Some(val)
+                .filter(|val| val.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|val| val.parse::<usize>().ok())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length")
+                })?;
             if len > MAX_FORWARD_REQUEST_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -705,8 +792,11 @@ fn chunked_body_complete(body: &[u8]) -> io::Result<Option<usize>> {
         let size_line = std::str::from_utf8(&body[pos..pos + rel_crlf])
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 chunk size"))?;
         let hex_part = size_line.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(hex_part, 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
+        // `from_str_radix` alone takes a leading `+`.
+        let size = Some(hex_part)
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| usize::from_str_radix(hex, 16).ok())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
         pos += rel_crlf + 2;
         if size == 0 {
             if body[pos..].starts_with(b"\r\n") {
@@ -731,30 +821,26 @@ fn chunked_body_complete(body: &[u8]) -> io::Result<Option<usize>> {
     }
 }
 
+/// The request with its `Connection` header replaced by `Connection: close`, cut after `body_len`
+/// body bytes. Every other byte of the head is kept, UTF-8 or not.
 fn normalize_http_connection_close(buf: &[u8], hdr_end: usize, body_len: usize) -> Vec<u8> {
-    let head = std::str::from_utf8(&buf[..hdr_end]).unwrap_or_default();
-    let mut out = String::with_capacity(hdr_end + 32);
-    for (idx, line) in head.split("\r\n").enumerate() {
-        if idx > 0
-            && line
-                .split_once(':')
-                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("connection"))
-        {
-            continue;
+    let mut out = Vec::with_capacity(buf.len() + 32);
+    // Each line keeps its line ending but the last, whose CRLF starts the blank line.
+    for line in buf[..hdr_end + 2].split_inclusive(|&b| b == b'\n') {
+        let key = line.split(|&b| b == b':').next().unwrap_or_default();
+        if !key.trim_ascii().eq_ignore_ascii_case(b"connection") {
+            out.extend_from_slice(line);
         }
-        out.push_str(line);
-        out.push_str("\r\n");
     }
-    out.push_str("Connection: close\r\n\r\n");
-    let mut raw = out.into_bytes();
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
     let end = (hdr_end + 4 + body_len).min(buf.len());
-    raw.extend_from_slice(&buf[hdr_end + 4..end]);
-    raw
+    out.extend_from_slice(&buf[hdr_end + 4..end]);
+    out
 }
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::Ipv4Addr;
 
     use hippius::Failure;
 
@@ -809,6 +895,7 @@ mod tests {
             remote_port: None,
             bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
             max_connections: Some(1),
+            allow_host: Vec::new(),
             direct: false,
             owner_key_file: None,
         };
@@ -825,7 +912,11 @@ mod tests {
         assert!(looks_like_http_request(
             b"GET /health HTTP/1.1\r\nHost: 127.0.0.1"
         ));
+        assert!(looks_like_http_request(
+            b"brew /a b HTTP/1.1\r\nX-Name: \xe9"
+        ));
         assert!(!looks_like_http_request(b"\xff\x00"));
+        assert!(!looks_like_http_request(b" / HTTP/1.1"));
         assert!(!looks_like_http_request(b"PING"));
         assert!(!looks_like_http_request(b"bad line format"));
 
@@ -842,6 +933,9 @@ mod tests {
             &b"POST /x HTTP/1.1\r\nMalformedNoColon"[..],
             b"POST /x HTTP/1.1\r\nTransfer-Encoding: gzip",
             b"POST /x HTTP/1.1\r\nContent-Length: nope",
+            b"POST /x HTTP/1.1\r\nContent-Length: +5",
+            b"POST /x HTTP/1.1\r\nContent-Length:",
+            b"POST /x HTTP/1.1\r\nContent-Length: 99999999999999999999999",
             b"POST /x HTTP/1.1\r\nContent-Length: 99999999",
             b"POST /x HTTP/1.1\r\nContent-Length: 4\r\nContent-Length: 5",
             b"POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 4",
@@ -857,7 +951,13 @@ mod tests {
         assert_eq!(chunked_body_complete(b"3\r\nab").unwrap(), None);
         assert_eq!(chunked_body_complete(b"0\r\nX-Trailer: inc").unwrap(), None);
         assert!(chunked_body_complete(b"\xff\r\n").is_err());
-        assert!(chunked_body_complete(b"ZZ\r\n").is_err());
+        for bad_size in ["ZZ", "+5", "-0", "", ";x", "fffffffffffffffff"] {
+            let body = format!("{bad_size}\r\nabcde\r\n0\r\n\r\n");
+            assert!(
+                chunked_body_complete(body.as_bytes()).is_err(),
+                "{bad_size}"
+            );
+        }
         assert!(chunked_body_complete(b"1\r\naXX").is_err());
 
         assert_eq!(
@@ -879,9 +979,16 @@ mod tests {
         let raw = b"POST /api HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nhi";
         let hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let norm = normalize_http_connection_close(raw, hdr_end, 2);
-        let norm_str = std::str::from_utf8(&norm).unwrap();
-        assert!(norm_str.contains("Connection: close\r\n\r\nhi"));
-        assert!(!norm_str.contains("keep-alive"));
+        assert_eq!(
+            norm.as_slice(),
+            b"POST /api HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+        );
+        // A head that is not UTF-8 is framed like any other, its bytes unchanged.
+        let latin = b"GET / HTTP/1.1\r\nX-Name: \xe9\r\n\r\n";
+        assert_eq!(
+            normalize_http_connection_close(latin, latin.len() - 4, 0),
+            b"GET / HTTP/1.1\r\nX-Name: \xe9\r\nConnection: close\r\n\r\n"
+        );
 
         // Exercise read_inbound_request_with_limit: oversized raw payload, split HTTP POST body,
         // and idle timeout with 0 bytes.
@@ -915,23 +1022,38 @@ mod tests {
         });
         let (mut s1, _) = listener.accept().unwrap();
         assert_eq!(
-            read_inbound_request_with_limit(&mut s1, 8, Duration::from_secs(1))
+            read_inbound_request_with_limit(&mut s1, 8, (Duration::from_secs(1), REQUEST_DEADLINE))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidData
         );
         let (mut s2, _) = listener.accept().unwrap();
-        let (b2, is_h2) =
-            read_inbound_request_with_limit(&mut s2, 1024, Duration::from_secs(1)).unwrap();
+        let (b2, is_h2) = read_inbound_request_with_limit(
+            &mut s2,
+            1024,
+            (Duration::from_secs(1), REQUEST_DEADLINE),
+        )
+        .unwrap();
         assert!(is_h2);
         assert!(b2.ends_with(b"2\r\nab\r\n0\r\n\r\n"));
         let (mut s2b, _) = listener.accept().unwrap();
-        let (b2b, is_h2b) =
-            read_inbound_request_with_limit(&mut s2b, 1024, Duration::from_secs(1)).unwrap();
+        let (b2b, is_h2b) = read_inbound_request_with_limit(
+            &mut s2b,
+            1024,
+            (Duration::from_secs(1), REQUEST_DEADLINE),
+        )
+        .unwrap();
         assert!(is_h2b);
         assert!(b2b.ends_with(b"\r\n\r\nabcd"));
         let (mut s3, _) = listener.accept().unwrap();
-        assert!(read_inbound_request_with_limit(&mut s3, 1024, Duration::from_millis(20)).is_err());
+        assert!(
+            read_inbound_request_with_limit(
+                &mut s3,
+                1024,
+                (Duration::from_millis(20), REQUEST_DEADLINE)
+            )
+            .is_err()
+        );
         writer.join().unwrap();
     }
 
@@ -1054,6 +1176,7 @@ mod tests {
             &mut relay,
             "127.0.0.1:8000 inside sandbox sbx_1",
             (None, MAX_PENDING_CONNECTIONS),
+            &[],
         )
         .unwrap_err();
         client.join().unwrap();
@@ -1083,7 +1206,7 @@ mod tests {
                 assert_eq!(answer, "HTTP/1.1 204 No Content\r\n\r\n");
             }
         });
-        let served = forward_loop(&listener, &mut relay, "test", (Some(2), 4)).unwrap();
+        let served = forward_loop(&listener, &mut relay, "test", (Some(2), 4), &[]).unwrap();
         client.join().unwrap();
         assert_eq!(served, 2);
     }
@@ -1114,14 +1237,14 @@ mod tests {
             assert_eq!(answer, "PONG");
         });
         assert_eq!(
-            forward_loop(&listener, &mut relay, "test", (Some(1), 1)).unwrap(),
+            forward_loop(&listener, &mut relay, "test", (Some(1), 1), &[]).unwrap(),
             1
         );
         client.join().unwrap();
 
         // A non-blocking listener's `accept` fails with `WouldBlock` at once.
         listener.set_nonblocking(true).unwrap();
-        let failed = forward_loop(&listener, &mut relay, "test", (None, 1)).unwrap_err();
+        let failed = forward_loop(&listener, &mut relay, "test", (None, 1), &[]).unwrap_err();
         assert_eq!(failed.code(), hippius::Code::Internal);
         assert!(
             failed
@@ -1136,6 +1259,8 @@ mod tests {
     #[test]
     fn a_split_http_head_is_read_whole_and_an_endless_or_stalled_head_is_refused() {
         assert!(may_be_http_head(b"GET "));
+        assert!(may_be_http_head(b"get /"));
+        assert!(!may_be_http_head(b"hello world"));
         assert!(may_be_http_head(b"GET /x HTTP/1.1\r\nHost"));
         assert!(!may_be_http_head(b"PING"));
         assert!(!may_be_http_head(b"SSH-2.0-OpenSSH\r\n"));
@@ -1176,23 +1301,170 @@ mod tests {
             drop((split, method_only, endless, stalled));
         });
         let next = || listener.accept().unwrap().0;
-        let (split, is_http) =
-            read_inbound_request_with_limit(&mut next(), 1024, Duration::from_secs(5)).unwrap();
+        let (split, is_http) = read_inbound_request_with_limit(
+            &mut next(),
+            1024,
+            (Duration::from_secs(5), REQUEST_DEADLINE),
+        )
+        .unwrap();
         assert!(is_http);
         assert!(split.starts_with(b"GET /split HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"));
-        let (method_only, is_http) =
-            read_inbound_request_with_limit(&mut next(), 1024, Duration::from_secs(5)).unwrap();
+        let (method_only, is_http) = read_inbound_request_with_limit(
+            &mut next(),
+            1024,
+            (Duration::from_secs(5), REQUEST_DEADLINE),
+        )
+        .unwrap();
         assert!(is_http);
         assert!(method_only.starts_with(b"GET /m HTTP/1.1\r\n"));
         let endless = read_inbound_request_with_limit(
             &mut next(),
             MAX_FORWARD_REQUEST_BYTES,
-            Duration::from_secs(5),
+            (Duration::from_secs(5), REQUEST_DEADLINE),
         )
         .unwrap_err();
-        assert_eq!(endless.kind(), io::ErrorKind::InvalidData);
-        assert!(read_inbound_request_with_limit(&mut next(), 1024, pause).is_err());
+        assert_eq!(endless.kind(), HEAD_TOO_LARGE);
+        assert!(
+            read_inbound_request_with_limit(&mut next(), 1024, (pause, REQUEST_DEADLINE)).is_err()
+        );
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn an_http_request_is_relayed_only_for_a_loopback_or_an_allowed_host() {
+        let allowed = ["app.localhost".to_owned(), "[2001:db8::1]".to_owned()];
+        let request = |host: &str| format!("GET / HTTP/1.1\r\n{host}\r\n\r\nHost: body.test");
+        for host in [
+            "Host: localhost",
+            "Host: LOCALHOST:8080",
+            "Host: 127.0.0.1:65535",
+            "host:127.1.2.3",
+            "Host: [::1]:8080",
+            "Host: [::1]",
+            "Host: App.LocalHost:1",
+            "Host: [2001:db8::1]:443",
+            "X-Host: other.test",
+        ] {
+            assert!(host_allowed(request(host).as_bytes(), &allowed), "{host}");
+        }
+        for host in [
+            "Host: other.test",
+            "Host: other.test:8080",
+            "Host: localhost.other.test",
+            "Host: 127.0.0.1.other.test",
+            "Host: 192.0.2.1",
+            "Host: ::1",
+            "Host: [::2]",
+            "Host: [127.0.0.1]",
+            "Host: localhost:http",
+            "Host:",
+            "Host : other.test",
+            "Host: localhost\r\nHost: other.test",
+            "X: 1\nHost: other.test",
+        ] {
+            assert!(!host_allowed(request(host).as_bytes(), &allowed), "{host}");
+        }
+    }
+
+    /// A request refused for its `Host` is answered `403`, whatever its method and whatever else
+    /// its head holds, a head over the limit `431`; neither is relayed or counted.
+    #[test]
+    fn another_host_gets_403_and_a_large_head_431_and_neither_is_relayed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut relayed = 0;
+        let mut relay = |_: &[u8], is_http: bool| -> Result<AgentExecResult> {
+            relayed += 1;
+            Ok(exec_result(if is_http { b"http" } else { b"raw" }, Some(0)))
+        };
+        let client = thread::spawn(move || {
+            for request in [
+                &b"GET / HTTP/1.1\r\nHost: other.test:80\r\n\r\n"[..],
+                b"brew / HTTP/1.1\r\nHost: other.test\r\n\r\n",
+                b"GET / HTTP/1.1\r\nX-Name: \xe9\r\nHost: other.test\r\n\r\n",
+                b"GET / HTTP/1.1\r\nHost: other.test\r\nUpgrade: websocket\r\n\r\n",
+            ] {
+                let answer = exchange(addr, request);
+                assert!(answer.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{answer}");
+                assert!(answer.contains("--allow-host <host>"), "{answer}");
+            }
+            for method in ["GET", "brew"] {
+                // One byte over the limit, so the forwarder has read it all when it answers.
+                let mut head = format!("{method} /").into_bytes();
+                head.resize(MAX_HTTP_HEAD_BYTES + 1, b'a');
+                let answer = exchange(addr, &head);
+                assert!(
+                    answer.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+                    "{answer}"
+                );
+            }
+            let allowed = b"GET / HTTP/1.1\r\nHost: app.test:8080\r\n\r\n";
+            assert_eq!(exchange(addr, allowed), "http");
+            assert_eq!(exchange(addr, b"GET / HTTP/1.0\r\n\r\n"), "http");
+            assert_eq!(exchange(addr, b"hello Host: other.test"), "raw");
+        });
+        let hosts = ["app.test".to_owned()];
+        let served = forward_loop(&listener, &mut relay, "test", (Some(3), 4), &hosts).unwrap();
+        client.join().unwrap();
+        assert_eq!((served, relayed), (3, 3));
+    }
+
+    /// A request whose deadline has passed before the first read fails as timed out, without
+    /// reading.
+    #[test]
+    fn a_request_past_its_deadline_is_not_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let late = read_inbound_request_with_limit(
+            &mut server,
+            MAX_FORWARD_REQUEST_BYTES,
+            (Duration::from_secs(1), Duration::ZERO),
+        )
+        .unwrap_err();
+        assert_eq!(late.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// A connection that keeps sending, or keeps its answer waiting, ends at its deadline however
+    /// short its pauses are.
+    #[test]
+    fn a_slow_request_and_a_slow_reader_end_at_their_deadlines() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let sender = thread::spawn(move || {
+            client
+                .write_all(b"POST / HTTP/1.1\r\nContent-Length: 1000000\r\n\r\n")
+                .unwrap();
+            // Ends when the server closes the connection.
+            while client.write_all(b"x").is_ok() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let late = read_inbound_request_with_limit(
+            &mut server,
+            MAX_FORWARD_REQUEST_BYTES,
+            (Duration::from_secs(60), Duration::from_millis(100)),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            late.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ));
+        drop(server);
+        sender.join().unwrap();
+
+        // More than the socket buffers hold, to a client that never reads.
+        let silent = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let answer = vec![b'x'; 64 * 1024 * 1024];
+        write_answer(&mut server, &answer, Duration::from_millis(100));
+        drop(server);
+        let mut got = Vec::new();
+        drop((&silent).read_to_end(&mut got));
+        assert!(got.len() < answer.len());
     }
 
     /// Issue #163 and #162: the guest relay script runs under dash and busybox `sh` (or `sh`),

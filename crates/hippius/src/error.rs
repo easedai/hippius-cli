@@ -451,6 +451,9 @@ struct Inner {
     /// from JSON `retry_after_ms` so callers do not wait past a day, while still letting internal
     /// short-window retry loops refuse to retry).
     retry_after_over_limit: bool,
+    /// Whether the request may have reached the server and its answer never came, or broke off
+    /// ([`Error::answer_was_lost`]).
+    unanswered: bool,
 }
 
 /// Whether the caller may retry, and after how long. `hippius` itself never retries
@@ -483,6 +486,7 @@ impl Error {
             stdout: None,
             stdout_is_list: false,
             retry_after_over_limit: false,
+            unanswered: false,
         }))
     }
 
@@ -821,6 +825,21 @@ impl Error {
     pub fn with_details(mut self, details: Value) -> Self {
         self.0.details = Some(details);
         self
+    }
+
+    #[must_use]
+    pub(crate) fn with_answer_lost(mut self) -> Self {
+        self.0.unanswered = true;
+        self
+    }
+
+    /// Whether the server may have done what the request asked without a usable answer: the
+    /// request may have been sent and no answer came, the answer broke off, or it was a 5xx or a
+    /// redirect. Set for a request marked [`crate::Request::changes_nothing`] too, whose
+    /// `side_effects` stay `none`; false when the request never left, or a 4xx answered it.
+    pub fn answer_was_lost(&self) -> bool {
+        let status = self.0.http_status;
+        self.0.unanswered || status.is_some_and(|s| s >= 500 || (300..400).contains(&s))
     }
 
     /// What the command did to the server before it failed.

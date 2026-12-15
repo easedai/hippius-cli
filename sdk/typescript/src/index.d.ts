@@ -98,8 +98,9 @@ export interface SandboxJobLogsOptions {
 }
 
 export interface SandboxVerifyReceiptOptions {
+  /** The public key of the owner whose receipt this must be, from that owner. */
+  readonly expectedOwnerPk: string;
   readonly expectedMeasurement?: string;
-  readonly expectedOwnerPk?: string;
   readonly hippiusBin?: string;
 }
 
@@ -237,7 +238,7 @@ export declare class Sandbox {
   static list(options?: SandboxListOptions): Promise<Sandbox[]>;
   static verifyReceipt(
     receiptFile: string,
-    options?: SandboxVerifyReceiptOptions,
+    options: SandboxVerifyReceiptOptions,
   ): Promise<ReceiptVerification>;
   refresh(): Promise<Sandbox>;
   exec(cmd: readonly string[] | string, options?: SandboxExecOptions): Promise<ExecResult>;

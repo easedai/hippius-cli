@@ -305,6 +305,8 @@ fn a_2xx_body_failure_is_maybe_sent_whatever_the_error_says() {
         ));
     }
     for error in [tls(), unreachable()] {
+        let lost = transport_error_as(&error, Transport::MaybeSent, false, &attempt());
+        assert!(lost.answer_was_lost(), "{lost}");
         let json = transport_error_as(&error, Transport::MaybeSent, true, &attempt()).to_json();
         assert_eq!(json["error"]["side_effects"], "partial", "{error}");
         assert_eq!(json["error"]["retryable"], false, "{error}");

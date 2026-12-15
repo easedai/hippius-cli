@@ -22,11 +22,22 @@ FAKE_HIPPIUS_SCRIPT = textwrap.dedent(
     import json, os, sys
 
     log_path = os.environ["FAKE_HIPPIUS_LOG"]
+    env_file = next(
+        (a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--env-file=")), None
+    )
+    env_mode = env_entries = None
+    if env_file is not None:
+        env_mode = os.stat(env_file).st_mode & 0o777
+        with open(env_file, encoding="utf-8") as fh:
+            env_entries = json.load(fh)
     with open(log_path, "a", encoding="utf-8") as fh:
         fh.write(json.dumps({
             "argv": sys.argv[1:],
             "has_token": "HIPPIUS_TOKEN" in os.environ,
             "token_origin": os.environ.get("HIPPIUS_TOKEN_ORIGIN"),
+            "env_file": env_file,
+            "env_mode": env_mode,
+            "env": env_entries,
         }) + "\\n")
 
     args = sys.argv[1:]
@@ -243,6 +254,27 @@ class SandboxPythonSdkTests(unittest.TestCase):
             if line.strip()
         ]
 
+    def test_env_values_go_in_a_private_file_that_is_removed(self) -> None:
+        env = {"API_SECRET": "top_secret", "TEXT": 'two\nlines "\u00e9"'}
+        opts = SandboxClientOptions(hippius_bin=str(self.hippius_path))
+        sbx = Sandbox.create(env=env, options=opts)
+        sbx.exec(["true"], env=env)
+        sbx.exec_detach(["true"], env=env)
+        with self.assertRaises(HippiusError):
+            sbx.exec(["fail-cmd"], env=env)
+        sbx.exec(["true"], env={})
+
+        *with_env, without = self._logged_calls()
+        self.assertEqual(len(with_env), 4)
+        for call in with_env:
+            argv = call["argv"]
+            self.assertNotIn("top_secret", json.dumps(argv))
+            self.assertFalse([arg for arg in argv if arg.startswith("--env=")])
+            self.assertEqual(call["env"], env)
+            self.assertEqual(call["env_mode"], 0o600)
+            self.assertFalse(Path(call["env_file"]).parent.exists())
+        self.assertIsNone(without["env_file"])
+
     def test_full_lifecycle_jobs_files_receipts_and_token_hygiene(self) -> None:
         secret_tok = "hipc_pat_unit_test_secret_value"
         opts = SandboxClientOptions(
@@ -347,11 +379,14 @@ class SandboxPythonSdkTests(unittest.TestCase):
 
         verdict = Sandbox.verify_receipt(
             self.dir / "rcpt.json",
+            expected_owner_pk="ef" * 32,
             expected_measurement="ab" * 48,
             hippius_bin=str(self.hippius_path),
         )
         self.assertTrue(verdict.verified)
         self.assertEqual(verdict.product, "Genoa")
+        verify_argv = self._logged_calls()[-1]["argv"]
+        self.assertIn("--expected-owner-pk=" + "ef" * 32, verify_argv)  # type: ignore[arg-type]
 
         # Verify token was NEVER passed on argv in any call!
         calls = self._logged_calls()

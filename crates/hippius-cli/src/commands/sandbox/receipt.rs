@@ -1,6 +1,7 @@
 //! `hippius sandbox exec --receipt-out <PATH>` and `hippius sandbox verify-receipt --receipt-file
-//! <PATH>`: mode-`0600` hardware-attested execution receipts (`hippius.sandbox-exec-receipt.v1`)
-//! and offline AMD SEV-SNP + Ed25519 verification (`auth: none`).
+//! <PATH> --expected-owner-pk <HEX>`: mode-`0600` execution receipts signed by the sandbox's owner
+//! (`hippius.sandbox-exec-receipt.v1`), and their offline Ed25519 + AMD SEV-SNP verification
+//! (`auth: none`).
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -74,6 +75,7 @@ pub(super) fn verify_cmd_with_roots(
         what: "execution receipt",
     }
     .read(MAX_RECEIPT_BYTES)?;
+    let mut policy = SandboxAttestationPolicy::from_env()?;
     if ctx.dry_run() {
         return Ok(Printed::Document(local_dry_run(
             "verify_sandbox_receipt",
@@ -83,16 +85,11 @@ pub(super) fn verify_cmd_with_roots(
             )]),
         )));
     }
-    let mut policy = SandboxAttestationPolicy::from_env()?;
     if let Some(meas) = args.expected_measurement.as_ref() {
         policy.expected_measurement_hex = Some(meas.clone());
     }
-    let verdict = verify_sandbox_exec_receipt_with_roots(
-        &raw,
-        &policy,
-        args.expected_owner_pk.as_deref(),
-        roots,
-    )?;
+    let verdict =
+        verify_sandbox_exec_receipt_with_roots(&raw, &policy, &args.expected_owner_pk, roots)?;
     Ok(render_verdict(ctx, &verdict))
 }
 

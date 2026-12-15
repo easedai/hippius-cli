@@ -3,8 +3,9 @@
 //! best-effort orphan-PAT revocation, and RFC 8628 polling.
 
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
-use std::process::{Command, Stdio};
+use std::ffi::{OsStr, OsString};
+use std::path::Path;
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -18,10 +19,13 @@ use hippius::{
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
+use super::logout::CONSOLE_TOKENS;
 use super::{Login, Waited};
 use crate::cli::LoginArgs;
 use crate::commands::{self, Printed, object, poll};
 use crate::context::Context;
+use crate::extensions;
+use crate::hidden::DiscardTyped;
 
 /// Maximum number of scope items accepted on `--scopes` or from the server.
 const MAX_SCOPES: usize = 16;
@@ -69,13 +73,16 @@ pub(super) fn login_web(ctx: &Context<'_>, args: &LoginArgs) -> Result<Printed> 
     // The token is minted only once the user approves, so a config that cannot store it is
     // refused first, before anything is sent, rather than after the browser.
     ConfigFile::check_writable(&login.path)?;
+    // Nothing below reads the terminal, so what is typed there is dropped when the command ends.
+    let _discard = ctx.can_prompt().then_some(DiscardTyped);
     let (start, received) = start_device_flow(ctx, &client, &label, &scopes)?;
-    Context::device_notice(&format!(
-        "open `{}` in a browser and enter the code `{}`",
-        start.verification_uri, start.user_code
-    ));
-    let opener = browser_opener_program(cfg!(target_os = "macos"));
-    maybe_open_browser(&start.verification_uri, opens_browser, opener, OPENER_GRACE);
+    Context::device_notice(&first_note(ctx, &start, &label));
+    maybe_open_browser(
+        &start.verification_uri,
+        opens_browser,
+        &browser_opener(),
+        OPENER_GRACE,
+    );
     let approved = poll_for_token(ctx, &client, &login.target, (&start, received), &scopes)?;
     ctx.mark_written();
     let metadata = TokenMetadata {
@@ -104,6 +111,9 @@ pub(super) fn login_web(ctx: &Context<'_>, args: &LoginArgs) -> Result<Printed> 
             ("expires_at", json!(approved.expires_at)),
         ]));
     }
+    if replaces {
+        ctx.run_warning(&replaced_warning(&login));
+    }
     if login.overrides.token.is_some() {
         ctx.warning(super::ENV_TOKEN_WINS_WARNING);
     } else if let Some(command) = ctx.next_command("auth status") {
@@ -112,6 +122,44 @@ pub(super) fn login_web(ctx: &Context<'_>, args: &LoginArgs) -> Result<Printed> 
         ));
     }
     Ok(Printed::Document(doc))
+}
+
+/// The note that asks for the approval: the address, the code, and the label the console lists
+/// the token under. A person who can be asked is told how to store a token they already hold,
+/// since nothing typed here is read.
+fn first_note(ctx: &Context<'_>, start: &ValidatedStart, label: &str) -> String {
+    let mut note = format!(
+        "open `{}` in a browser and enter the code `{}`; the console lists the new token as \
+         `{label}`",
+        start.verification_uri, start.user_code
+    );
+    if ctx.can_prompt()
+        && let Some(command) = ctx.next_command("auth login --paste")
+    {
+        note += &format!(
+            "; nothing typed here is read: to store a token you already hold, stop this command \
+             and run `{command}`"
+        );
+    }
+    note
+}
+
+/// The warning after a sign-in replaced the token `login` read before it: that token is no
+/// longer stored, and still works for whoever holds a copy. It is named by its `token_id` when
+/// the profile held one.
+fn replaced_warning(login: &Login) -> String {
+    let id = login
+        .config
+        .stored_tokens()
+        .into_iter()
+        .find(|stored| stored.profile == login.profile && stored.extension.is_none())
+        .and_then(|stored| stored.metadata.token_id)
+        .filter(|id| is_valid_token_id(id))
+        .map_or_else(String::new, |id| format!(" `{id}`"));
+    format!(
+        "this sign-in did not revoke the token{id} it replaced; if that one is still valid, revoke \
+         it at `{CONSOLE_TOKENS}`"
+    )
 }
 
 fn dry_run_web(
@@ -163,14 +211,17 @@ pub(super) fn says_revoked(response: &hippius::Response) -> bool {
             .is_ok_and(|answer| answer.get("revoked") == Some(&Value::Bool(true)))
 }
 
-/// `err`, for a `200` of the poll that cannot be read as an approval: the API may have issued
-/// a token nobody holds, so the failure is `partial`, and the hint names where to remove it.
+/// `err`, for a `200` of the poll that cannot be read as an approval, or a failure after a poll
+/// whose answer was lost: the API may have issued a token nobody holds, so the failure is
+/// `partial` and not retryable, and the hint names where to remove it.
 fn unread_approval(ctx: &Context<'_>, err: Error) -> Error {
     ctx.mark_written();
-    err.with_side_effects(SideEffects::Partial).with_hint(
-        "remove the token this sign-in may have created in the console at \
-         `https://console.hippius.com/dashboard/settings`, then sign in again",
-    )
+    err.not_retryable()
+        .with_side_effects(SideEffects::Partial)
+        .with_hint(format!(
+            "remove the token this sign-in may have created in the console at \
+             `{CONSOLE_TOKENS}`, then sign in again"
+        ))
 }
 
 /// `store_err`, the failure to store the token the sign-in minted, once the token was revoked
@@ -193,9 +244,7 @@ fn unstored_pat_error(ctx: &Context<'_>, store_err: Error, token_id: &str, revok
     let hint = if revoked {
         fix
     } else {
-        format!(
-            "revoke `{token_id}` at `https://console.hippius.com/dashboard/settings`, then {fix}"
-        )
+        format!("revoke `{token_id}` at `{CONSOLE_TOKENS}`, then {fix}")
     };
     let error = match store_err.code() {
         Code::Usage => Error::internal(message),
@@ -394,17 +443,35 @@ fn detect_should_open_browser(ctx: &Context<'_>, no_browser: bool) -> bool {
     })
 }
 
+/// The system's own opener on macOS, by its path; elsewhere `xdg-open` has no fixed place, so
+/// it is looked up on `PATH`.
 const fn browser_opener_program(is_macos: bool) -> &'static str {
-    if is_macos { "open" } else { "xdg-open" }
+    if is_macos {
+        "/usr/bin/open"
+    } else {
+        "xdg-open"
+    }
+}
+
+/// The opener to start. A debug build starts the program `HIPPIUS_TEST_BROWSER_OPENER` names, so
+/// the test suite opens no browser on macOS, where the opener is not looked up on `PATH`. A
+/// release build has no such variable, as with the poll interval (`commands::poll`).
+fn browser_opener() -> OsString {
+    #[cfg(debug_assertions)]
+    if let Some(program) = crate::context::env_os("HIPPIUS_TEST_BROWSER_OPENER") {
+        return program;
+    }
+    browser_opener_program(cfg!(target_os = "macos")).into()
 }
 
 /// Starts `program` on `verification_uri` and says whether it opened a browser: `false` when it
 /// cannot be started, or exits with a failure within `grace`. One still running after `grace`
 /// is taken to have opened it: an opener may stay in the foreground as long as the browser
 /// does, and the sign-in must poll on schedule meanwhile (hippius-cli#151). A thread waits for
-/// it, so it is reaped whenever it exits, and is left running when `hippius` exits first.
-fn run_browser_opener(program: &str, verification_uri: &str, grace: Duration) -> bool {
-    let spawned = Command::new(program)
+/// it, so it is reaped whenever it exits, and is left running when `hippius` exits first. The
+/// opener and the browser it starts get no `HIPPIUS_*` or `HIPC_*` variable.
+fn run_browser_opener(program: &OsStr, verification_uri: &str, grace: Duration) -> bool {
+    let spawned = extensions::scrubbed(Path::new(program))
         .arg(verification_uri)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -423,7 +490,7 @@ fn run_browser_opener(program: &str, verification_uri: &str, grace: Duration) ->
     exit.recv_timeout(grace).unwrap_or(true)
 }
 
-fn maybe_open_browser(uri: &str, should_open: bool, program: &str, grace: Duration) {
+fn maybe_open_browser(uri: &str, should_open: bool, program: &OsStr, grace: Duration) {
     if should_open && !run_browser_opener(program, uri, grace) {
         Context::device_notice(&format!(
             "could not open a browser automatically; open `{uri}` manually"
@@ -461,13 +528,12 @@ fn start_device_flow(
     }
     let secret_doc = SecretValue::new(response.document()?);
     let answer: routes::auth::DeviceStartAnswer = view_of(secret_doc.as_value());
-    let allow_loopback_http = client.origin_str().starts_with("http://");
-    Ok((validate_start(answer, allow_loopback_http)?, received))
+    Ok((validate_start(answer, client.origin_str())?, received))
 }
 
 fn validate_start(
     answer: routes::auth::DeviceStartAnswer,
-    allow_loopback_http: bool,
+    api_origin: &str,
 ) -> Result<ValidatedStart> {
     let Some(device_code) = answer.device_code else {
         return Err(Error::internal(
@@ -497,9 +563,19 @@ fn validate_start(
             "cannot start the browser sign-in: the API answered without `verification_uri`",
         ));
     };
-    if !is_valid_verification_uri(&verification_uri, allow_loopback_http) {
+    let Some(address) = WebAddress::parse(&verification_uri) else {
         return Err(Error::internal(
             "cannot start the browser sign-in: the API answered with an unsafe `verification_uri`",
+        ));
+    };
+    if !address.serves_sign_in_of(api_origin) {
+        return Err(Error::internal(
+            "cannot start the browser sign-in: the API answered with a `verification_uri` on an \
+             unexpected host",
+        )
+        .with_hint(
+            "create a token in the console of that API and store it with `hippius auth login \
+             --token-file <path>`",
         ));
     }
     let Some(raw_expires) = answer.expires_in else {
@@ -530,69 +606,88 @@ fn is_valid_user_code(code: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Validates `verification_uri`: visible ASCII, no query string (`?`), no fragment (`#`), no
-/// credentials (`@`), no embedded `hipc_pat_` / `hipc_dev_` token (literal or
-/// percent-encoded), and `https://` strictly whenever the API origin is `https://` (allowing
-/// loopback `http://127.0.0.1`, `http://[::1]`, or `http://localhost` only when the API origin
-/// itself is loopback `http://`).
-fn is_valid_verification_uri(uri: &str, allow_loopback_http: bool) -> bool {
-    if uri.is_empty() || uri.len() > 2048 || !uri.bytes().all(|b| b.is_ascii_graphic()) {
-        return false;
-    }
-    if uri.contains(['?', '#', '@', '\\']) || has_prefixed_token(uri) {
-        return false;
-    }
-    let Some((scheme, rest)) = uri.split_once("://") else {
-        return false;
-    };
-    let authority = match rest.split_once('/') {
-        Some((auth, _)) => auth,
-        None => rest,
-    };
-    let (host, after) = if authority.starts_with('[') {
-        let Some(end) = authority.find(']') else {
-            return false;
-        };
-        if authority[1..end].parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
+/// The default API origin, and the host of the console that approves its sign-ins.
+const DEFAULT_ORIGIN: &str = "https://api.hippius.com";
+const CONSOLE_HOST: &str = "console.hippius.com";
+
+/// The scheme, host, and port of a web address whose whole text is safe to show in a note and
+/// to hand to a browser.
+struct WebAddress<'a> {
+    scheme: &'a str,
+    host: &'a str,
+    port: Option<u16>,
+}
+
+impl<'a> WebAddress<'a> {
+    /// Parses an `https://` or `http://` address of at most 2048 characters: a host name or a
+    /// bracketed IPv6 address, an optional port, and a path of letters, digits, and
+    /// `/ - . _ ~ % : + , =`, none of which a shell expands. `None` for anything else: a query
+    /// string, a fragment, credentials, or an embedded `hipc_pat_` / `hipc_dev_` token (literal
+    /// or percent-encoded).
+    fn parse(text: &'a str) -> Option<Self> {
+        if text.len() > 2048 || has_prefixed_token(text) {
+            return None;
         }
-        (&authority[..=end], &authority[end + 1..])
-    } else {
-        let (host, after) = match authority.find(':') {
-            Some(at) => (&authority[..at], &authority[at..]),
-            None => (authority, ""),
-        };
-        if host.is_empty()
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        let (scheme, rest) = text.split_once("://")?;
+        if !matches!(scheme, "https" | "http") {
+            return None;
+        }
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/-._~%:+,=".contains(&b))
         {
-            return false;
+            return None;
         }
-        (host, after)
-    };
-    if !after.is_empty() {
-        let Some(port) = after.strip_prefix(':') else {
-            return false;
+        let (host, after) = if let Some(open) = authority.strip_prefix('[') {
+            let (address, after) = open.split_once(']')?;
+            address.parse::<std::net::Ipv6Addr>().ok()?;
+            (&authority[..address.len() + 2], after)
+        } else {
+            let at = authority.find(':').unwrap_or(authority.len());
+            let (host, after) = authority.split_at(at);
+            let is_host_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.');
+            if host.is_empty() || !host.bytes().all(is_host_byte) {
+                return None;
+            }
+            (host, after)
         };
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        let Ok(num) = port.parse::<u16>() else {
-            return false;
+        let port = if after.is_empty() {
+            None
+        } else {
+            let digits = after.strip_prefix(':')?;
+            // `parse` alone would take a leading `+`.
+            if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(digits.parse::<u16>().ok().filter(|port| *port != 0)?)
         };
-        if num == 0 {
-            return false;
-        }
+        Some(Self { scheme, host, port })
     }
-    match scheme {
-        "https" => true,
-        "http" if allow_loopback_http => {
-            host.eq_ignore_ascii_case("127.0.0.1")
-                || host.eq_ignore_ascii_case("localhost")
-                || host.eq_ignore_ascii_case("[::1]")
+
+    /// Whether this address may serve the approval page of the API at `api_origin`. For the
+    /// default API that is the Hippius console over `https`, and nothing else. For another API
+    /// it is that console too, the API's own host, the `console.` host beside an `api.` one, or
+    /// this machine, over `https`, or over plain `http` on this machine when the API itself is
+    /// reached so.
+    fn serves_sign_in_of(&self, api_origin: &str) -> bool {
+        let is = |host: &str| self.host.eq_ignore_ascii_case(host);
+        let on_console = self.scheme == "https" && is(CONSOLE_HOST);
+        if api_origin == DEFAULT_ORIGIN {
+            return on_console && matches!(self.port, None | Some(443));
         }
-        _ => false,
+        let on_this_machine = is("127.0.0.1") || is("localhost") || is("[::1]");
+        match self.scheme {
+            "https" => {
+                let beside_api = WebAddress::parse(api_origin).is_some_and(|api| {
+                    let domain = api.host.split_once('.');
+                    let console = domain.filter(|(name, _)| name.eq_ignore_ascii_case("api"));
+                    is(api.host) || console.is_some_and(|(_, at)| is(&format!("console.{at}")))
+                });
+                on_console || on_this_machine || beside_api
+            }
+            _ => on_this_machine && api_origin.starts_with("http://"),
+        }
     }
 }
 
@@ -623,12 +718,40 @@ struct ApprovedToken {
     expires_at: Option<String>,
 }
 
+/// Polls until the sign-in is approved or fails. A poll whose answer was lost may have been
+/// the one that issued the token, so any failure after it says so, whatever ended the flow.
 fn poll_for_token(
     ctx: &Context<'_>,
     client: &Client,
     origin: &Given,
-    (start, received): (&ValidatedStart, Instant),
+    started: (&ValidatedStart, Instant),
     requested_scopes: &[String],
+) -> Result<ApprovedToken> {
+    let mut answer_lost = false;
+    let polled = poll_until_answered(
+        ctx,
+        client,
+        (origin, requested_scopes),
+        started,
+        &mut answer_lost,
+    );
+    match polled {
+        // One that is `partial` already says what became of the token.
+        Err(err) if answer_lost && matches!(err.side_effects(), SideEffects::None) => {
+            Err(unread_approval(ctx, err))
+        }
+        polled => polled,
+    }
+}
+
+/// The poll loop of [`poll_for_token`]. Sets `answer_lost` once a poll may have been sent and
+/// its answer did not come ([`Error::answer_was_lost`]).
+fn poll_until_answered(
+    ctx: &Context<'_>,
+    client: &Client,
+    (origin, requested_scopes): (&Given, &[String]),
+    (start, received): (&ValidatedStart, Instant),
+    answer_lost: &mut bool,
 ) -> Result<ApprovedToken> {
     let device_code = start.device_code.as_str();
     let code_redactions = hippius::redactions([device_code]);
@@ -652,7 +775,9 @@ fn poll_for_token(
         if (from_retry_after && pause > left) || Instant::now() >= deadline {
             return Err(device_expired_error(ctx));
         }
-        match ctx.send(client, &request) {
+        let sent = ctx.send(client, &request);
+        *answer_lost |= sent.as_ref().is_err_and(Error::answer_was_lost);
+        match sent {
             Ok(response) => {
                 return handle_poll_2xx(ctx, origin, &response, requested_scopes, &code_redactions);
             }
@@ -662,7 +787,9 @@ fn poll_for_token(
                     None => routes::auth::DevicePollError::default(),
                 };
                 match poll_err.error.as_deref() {
+                    // The code is unused so far, so no earlier poll issued a token.
                     Some("authorization_pending") => {
+                        *answer_lost = false;
                         failures = 0;
                         interval_secs = next_poll_interval(interval_secs, false, poll_err.interval);
                     }
@@ -671,6 +798,7 @@ fn poll_for_token(
                         interval_secs = next_poll_interval(interval_secs, true, poll_err.interval);
                     }
                     Some("access_denied") => {
+                        *answer_lost = false;
                         return Err(poll_terminal_error(
                             Error::new(Failure::Auth, "sign-in was denied in the console")
                                 .with_hint(rerun_web_hint(ctx)),
@@ -750,7 +878,13 @@ fn handle_poll_2xx(
             if let Some(raw) = answer.access_token.as_deref()
                 && let Some(orphan) = header_safe_bearer(raw)
             {
-                return Err(revoke_and_annotate(ctx, origin, orphan, err));
+                let token_id = valid_token_id(&answer);
+                return Err(revoke_and_annotate(
+                    ctx,
+                    origin,
+                    (orphan, token_id.as_deref()),
+                    err,
+                ));
             }
         }
         return Err(err);
@@ -761,24 +895,59 @@ fn handle_poll_2xx(
     };
     let secret_doc = SecretValue::new(doc);
     let answer: routes::auth::DevicePollAnswer = view_of(secret_doc.as_value());
+    let token_id = valid_token_id(&answer);
     match validate_approved(answer, requested_scopes) {
         Ok(approved) => Ok(approved),
-        Err((Some(orphan), err)) => Err(revoke_and_annotate(ctx, origin, orphan, err)),
+        Err((Some(orphan), err)) => Err(revoke_and_annotate(
+            ctx,
+            origin,
+            (orphan, token_id.as_deref()),
+            err,
+        )),
         Err((None, err)) => Err(unread_approval(ctx, err)),
     }
 }
 
-fn revoke_and_annotate(ctx: &Context<'_>, origin: &Given, orphan: Token, err: Error) -> Error {
+/// The `token_id` of an answer, when it is one that can be shown.
+fn valid_token_id(answer: &routes::auth::DevicePollAnswer) -> Option<String> {
+    answer
+        .token_id
+        .clone()
+        .filter(|token_id| is_valid_token_id(token_id))
+}
+
+/// `err`, which refuses an answer that held a token, once that token was revoked or not. One
+/// that was not is still valid, so the hint names where to revoke it, by `token_id` when the
+/// answer gave one.
+fn revoke_and_annotate(
+    ctx: &Context<'_>,
+    origin: &Given,
+    (orphan, token_id): (Token, Option<&str>),
+    err: Error,
+) -> Error {
     ctx.mark_written();
-    let revoked = revoke_orphaned_pat(ctx, origin, orphan);
-    let suffix = if revoked {
-        "the issued token was revoked on the server"
-    } else {
-        "could not revoke the issued token on the server"
-    };
-    let msg = format!("{}; {suffix}", err.message());
-    err.with_message(msg)
+    if revoke_orphaned_pat(ctx, origin, orphan) {
+        let message = format!(
+            "{}; the issued token was revoked on the server",
+            err.message()
+        );
+        return err
+            .with_message(message)
+            .with_side_effects(SideEffects::Partial);
+    }
+    let message = format!(
+        "{}; could not revoke the issued token on the server",
+        err.message()
+    );
+    let which = token_id.map_or_else(
+        || "the token this sign-in created".to_owned(),
+        |token_id| format!("`{token_id}`"),
+    );
+    err.with_message(message)
         .with_side_effects(SideEffects::Partial)
+        .with_hint(format!(
+            "revoke {which} at `{CONSOLE_TOKENS}`, then sign in again"
+        ))
 }
 
 /// Builds a [`Token`] only when `text` is already non-empty visible ASCII without leading or
@@ -1122,23 +1291,23 @@ mod tests {
         assert!(!is_non_empty_env_value(Some(OsStr::new("   "))));
         assert!(is_non_empty_env_value(Some(OsStr::new(":0"))));
 
-        assert_eq!(browser_opener_program(true), "open");
+        assert_eq!(browser_opener_program(true), "/usr/bin/open");
         assert_eq!(browser_opener_program(false), "xdg-open");
 
         let uri = "https://console.hippius.com/auth/device";
-        maybe_open_browser(uri, false, "false", OPENER_GRACE);
-        maybe_open_browser(uri, true, "true", OPENER_GRACE);
-        maybe_open_browser(uri, true, "false", OPENER_GRACE);
+        maybe_open_browser(uri, false, OsStr::new("false"), OPENER_GRACE);
+        maybe_open_browser(uri, true, OsStr::new("true"), OPENER_GRACE);
+        maybe_open_browser(uri, true, OsStr::new("false"), OPENER_GRACE);
         maybe_open_browser(
             uri,
             true,
-            "/nonexistent/hippius-no-such-browser-opener",
+            OsStr::new("/nonexistent/hippius-no-such-browser-opener"),
             OPENER_GRACE,
         );
-        assert!(run_browser_opener("true", uri, OPENER_GRACE));
-        assert!(!run_browser_opener("false", uri, OPENER_GRACE));
+        assert!(run_browser_opener(OsStr::new("true"), uri, OPENER_GRACE));
+        assert!(!run_browser_opener(OsStr::new("false"), uri, OPENER_GRACE));
         assert!(!run_browser_opener(
-            "/nonexistent/hippius-no-such-browser-opener",
+            OsStr::new("/nonexistent/hippius-no-such-browser-opener"),
             uri,
             OPENER_GRACE
         ));
@@ -1168,7 +1337,7 @@ mod tests {
         std::fs::set_permissions(&opener, std::os::unix::fs::PermissionsExt::from_mode(0o700))
             .unwrap();
         let opened = run_browser_opener(
-            opener.to_str().unwrap(),
+            opener.as_os_str(),
             "https://console.hippius.com/auth/device",
             Duration::from_millis(50),
         );
@@ -1185,24 +1354,44 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Whether `uri` is taken as the approval page of the API at `api_origin`.
+    fn taken(uri: &str, api_origin: &str) -> bool {
+        WebAddress::parse(uri).is_some_and(|address| address.serves_sign_in_of(api_origin))
+    }
+
     #[test]
-    fn verification_uri_enforces_https_and_rejects_secrets() {
-        for good in [
-            "https://console.hippius.com/auth/device",
-            "https://console.hippius.com:8443/auth/device",
-            "https://console.hippius.com",
+    fn the_approval_page_is_on_the_console_the_api_host_or_this_machine() {
+        let origins = [
+            "https://api.hippius.com",
+            "https://api.example.com:8443",
+            "http://127.0.0.1:8000",
+        ];
+        for (uri, expected) in [
+            (
+                "https://console.hippius.com/auth/device",
+                [true, true, true],
+            ),
+            ("https://Console.Hippius.com:443", [true, true, true]),
+            ("https://console.hippius.com:8443/auth", [false, true, true]),
+            ("https://api.example.com/auth/device", [false, true, false]),
+            ("https://api.example.com:9443/auth", [false, true, false]),
+            ("https://console.example.com/auth", [false, true, false]),
+            ("https://console.api.example.com/auth", [false; 3]),
+            ("https://localhost:3000/auth/device", [false, true, true]),
+            ("http://127.0.0.1:8080/auth/device", [false, false, true]),
+            ("http://[::1]:8080/auth/device", [false, false, true]),
+            ("http://localhost:3000/auth/device", [false, false, true]),
+            ("https://example.com/auth/device", [false; 3]),
+            ("https://console.hippius.com.example.com/auth", [false; 3]),
+            ("http://console.hippius.com/auth/device", [false; 3]),
+            ("http://api.example.com/auth/device", [false; 3]),
         ] {
-            assert!(is_valid_verification_uri(good, false), "{good}");
-            assert!(is_valid_verification_uri(good, true), "{good}");
+            assert_eq!(origins.map(|origin| taken(uri, origin)), expected, "{uri}");
         }
-        for loopback in [
-            "http://127.0.0.1:8080/auth/device",
-            "http://[::1]:8080/auth/device",
-            "http://localhost:3000/auth/device",
-        ] {
-            assert!(!is_valid_verification_uri(loopback, false), "{loopback}");
-            assert!(is_valid_verification_uri(loopback, true), "{loopback}");
-        }
+    }
+
+    #[test]
+    fn an_address_unsafe_to_show_or_open_is_not_parsed() {
         for bad in [
             "",
             &format!("https://console.hippius.com/{}", "a".repeat(2048)),
@@ -1213,7 +1402,14 @@ mod tests {
             "https://console.hippius.com/auth/\u{1b}[31m",
             "https://console.hippius.com/auth/hipc_dev_leaked123",
             "https://console.hippius.com/auth/hipc%5Fpat%5Fleaked123",
-            "http://console.hippius.com/auth/device",
+            "https://console.hippius.com/auth/`id`",
+            "https://console.hippius.com/auth/$(id)",
+            "https://console.hippius.com/auth/'a'",
+            "https://console.hippius.com/auth/\"a\"",
+            "https://console.hippius.com/auth/a;b",
+            "https://console.hippius.com/auth/a&b",
+            "https://console.hippius.com/auth/a|b",
+            "https://console.hippius.com/auth/a b",
             "ftp://console.hippius.com/auth/device",
             "console.hippius.com/auth/device",
             "https:///auth/device",
@@ -1223,10 +1419,11 @@ mod tests {
             "https://bad_host/auth",
             "https://console.hippius.com:/auth",
             "https://console.hippius.com:abc/auth",
+            "https://console.hippius.com:+443/auth",
             "https://console.hippius.com:0/auth",
             "https://console.hippius.com:65536/auth",
         ] {
-            assert!(!is_valid_verification_uri(bad, true), "{bad}");
+            assert!(WebAddress::parse(bad).is_none(), "{bad}");
         }
     }
 
@@ -1239,7 +1436,7 @@ mod tests {
             expires_in: Some(0),
             interval: Some(1),
         };
-        let clamped = validate_start(valid(), false).unwrap();
+        let clamped = validate_start(valid(), DEFAULT_ORIGIN).unwrap();
         assert_eq!((clamped.expires_in, clamped.interval), (1, 5));
         let high = validate_start(
             routes::auth::DeviceStartAnswer {
@@ -1247,7 +1444,7 @@ mod tests {
                 interval: Some(120),
                 ..valid()
             },
-            false,
+            DEFAULT_ORIGIN,
         )
         .unwrap();
         assert_eq!((high.expires_in, high.interval), (1800, 120));
@@ -1256,7 +1453,7 @@ mod tests {
                 interval: None,
                 ..valid()
             },
-            false,
+            DEFAULT_ORIGIN,
         )
         .unwrap();
         assert_eq!(default_iv.interval, 5);
@@ -1291,7 +1488,7 @@ mod tests {
                 ..valid()
             },
         ] {
-            assert!(validate_start(invalid, false).is_err());
+            assert!(validate_start(invalid, DEFAULT_ORIGIN).is_err());
         }
     }
 

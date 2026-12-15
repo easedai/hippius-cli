@@ -1,7 +1,7 @@
 //! Verdict rendering (`hippius.app-verdict.v1` JSON or clean text summary) and strict RA-TLS
 //! channel-binding gate enforced before signing any owner request.
 
-use hippius::app_verify::{Level, Verdict};
+use hippius::app_verify::{IndexHeadFacts, Level, Verdict};
 use hippius::{Error, Failure, Result, phrase};
 use serde_json::Value;
 
@@ -46,14 +46,26 @@ fn format_verdict_text(verdict: &Verdict) -> String {
     };
     line(&mut out, "format", verdict.format);
     line(&mut out, "level", "running");
+    if let Some(source) = &verdict.facts.nonce_source {
+        line(&mut out, "nonce_source", &word(source));
+    }
     if let Some(vm_id) = &verdict.facts.vm_id {
         line(&mut out, "vm_id", vm_id);
     }
     if let Some(sha) = &verdict.facts.compose_sha256 {
         line(&mut out, "compose_sha256", sha);
     }
+    if let Some(compose) = &verdict.facts.compose {
+        line(&mut out, "compose_source", compose.source);
+    }
     if let Some(product) = verdict.facts.product {
         line(&mut out, "product", product.label());
+    }
+    if let Some(mode) = &verdict.facts.manifest_trust {
+        line(&mut out, "manifest_trust", &word(mode));
+    }
+    if let Some(head) = &verdict.facts.index_head {
+        line(&mut out, "index_head", &index_head_text(head));
     }
     if let Some(manifest_sha) = &verdict.facts.manifest_sha256 {
         line(&mut out, "manifest_sha256", manifest_sha);
@@ -75,16 +87,40 @@ fn format_verdict_text(verdict: &Verdict) -> String {
             .collect();
         line(&mut out, "services", &names.join(", "));
     }
-    let residuals: Vec<String> = verdict
-        .residuals
-        .iter()
-        .filter_map(|r| serde_json::to_value(r).ok())
-        .filter_map(|v| v.as_str().map(str::to_owned))
-        .collect();
+    let residuals: Vec<String> = verdict.residuals.iter().map(word).collect();
     if !residuals.is_empty() {
         line(&mut out, "residuals", &residuals.join(", "));
     }
+    for note in &verdict.notes {
+        line(&mut out, "note", note);
+    }
     out
+}
+
+/// The word `value`, a unit enum variant, has in the JSON verdict.
+fn word(value: &impl serde::Serialize) -> String {
+    let json = serde_json::to_value(value).expect("a unit variant serializes to JSON");
+    json.as_str().unwrap_or_default().to_owned()
+}
+
+/// The release index head of a verdict and the age policy it met, on one line.
+fn index_head_text(head: &IndexHeadFacts) -> String {
+    let age = match head.max_age_s {
+        Some(limit) => format!("max age {limit} s"),
+        None => "no max age".to_owned(),
+    };
+    let min_seq = head
+        .min_seq
+        .map_or(String::new(), |min| format!(", min seq {min}"));
+    let first_use = if head.first_use {
+        ", trusted on first use"
+    } else {
+        ""
+    };
+    format!(
+        "seq {}, issued_at {}, key {}, {age}{min_seq}{first_use}",
+        head.seq, head.issued_at, head.key_id
+    )
 }
 
 /// Enforces that `verdict` reports an attested `guest_release` at or above `floor`'s release
@@ -105,7 +141,6 @@ pub(super) fn require_min_guest_release(
         Some(g) => g.to_string(),
         None => "unknown".to_owned(),
     };
-    let hint_rel = got_opt.unwrap_or(0);
     Err(Error::new(
         Failure::Validation,
         format!(
@@ -113,9 +148,17 @@ pub(super) fn require_min_guest_release(
         ),
     )
     .with_hint(format!(
-        "upgrade the VM with `hippius compute app-engine guest-components update {vm_id}`, or pass `--min-guest-release {hint_rel}` if intentional"
+        "upgrade the VM with `hippius compute app-engine guest-components update {vm_id}`, or set `--min-guest-release` to the lowest release you accept"
     ))
     .with_details(doc))
+}
+
+/// Warns, once attestation names the image, when `--min-guest-release` is below the newest
+/// release the signed index lists for it.
+pub(super) fn warn_if_floor_is_behind(ctx: &Context<'_>, verdict: &Verdict, floor: &GuestFloor) {
+    if let Some(warning) = floor.behind_warning(verdict.facts.image.as_deref()) {
+        ctx.run_warning(&warning);
+    }
 }
 
 /// Hard cryptographic gate before signing `HIPPIUS_APP_OWNER_REQ_V1` or
@@ -226,10 +269,19 @@ mod tests {
     use clap::Parser as _;
     use hippius::Code;
     use hippius::app_verify::{
-        Facts, ObservationFacts, ObservedServiceFacts, Product, Residual, Step,
+        ComposeFacts, Facts, NonceSource, ObservationFacts, ObservedServiceFacts, Product,
+        Residual, Step, manifest,
     };
 
     use super::*;
+
+    fn at_least(given: u64) -> GuestFloor {
+        GuestFloor {
+            given: Some(given),
+            newest: std::collections::BTreeMap::new(),
+            partial: false,
+        }
+    }
 
     fn sample_running_verdict() -> Verdict {
         Verdict {
@@ -265,10 +317,59 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one verdict fixture walks every refusal of the channel-bound gate"
-    )]
+    fn the_text_verdict_names_where_each_input_came_from() {
+        let mut verdict = sample_running_verdict();
+        verdict.notes = vec!["first note", "second note"];
+        verdict.facts.nonce_source = Some(NonceSource::Fresh);
+        verdict.facts.manifest_trust = Some(manifest::TrustMode::Index);
+        verdict.facts.compose = Some(ComposeFacts {
+            source: "api",
+            services: Vec::new(),
+            logs: "off".to_owned(),
+            publish_compose: false,
+            secret_names: Vec::new(),
+            upgrade_from: Vec::new(),
+        });
+        let mut head = IndexHeadFacts {
+            seq: 7,
+            issued_at: 1_750_000_000,
+            key_id: "ab12".to_owned(),
+            max_age_s: Some(604_800),
+            min_seq: None,
+            first_use: false,
+        };
+        verdict.facts.index_head = Some(head.clone());
+        let text = format_verdict_text(&verdict);
+        for line in [
+            "nonce_source        fresh\n",
+            "compose_source      api\n",
+            "manifest_trust      index\n",
+            "index_head          seq 7, issued_at 1750000000, key ab12, max age 604800 s\n",
+            "note                first note\n",
+            "note                second note\n",
+        ] {
+            assert!(text.contains(line), "{line}{text}");
+        }
+        head.max_age_s = None;
+        head.min_seq = Some(6);
+        head.first_use = true;
+        assert_eq!(
+            index_head_text(&head),
+            "seq 7, issued_at 1750000000, key ab12, no max age, min seq 6, trusted on first use"
+        );
+    }
+
+    #[test]
+    fn a_guest_release_below_the_floor_names_the_upgrade_and_no_number_to_pass() {
+        let refused =
+            require_min_guest_release(&sample_running_verdict(), "vm-1a2b", &at_least(4), "no")
+                .unwrap_err();
+        let hint = refused.hint().unwrap();
+        assert!(hint.contains("guest-components update vm-1a2b"), "{hint}");
+        assert!(!hint.contains("--min-guest-release 3"), "{hint}");
+    }
+
+    #[test]
     fn renders_running_and_failed_verdicts_and_enforces_channel_bound_gate() {
         let cli = crate::cli::Cli::try_parse_from(["hippius", "version"]).unwrap();
         let terminal = crate::output::Terminal::detect();
@@ -323,38 +424,25 @@ mod tests {
         assert!(format_verdict_text(&cb_false).contains("channel_bound       false\n"));
 
         let sha = "AA".repeat(32);
-        require_channel_bound_app(&running, "vm-1a2b", &sha, &GuestFloor::Given(3)).unwrap();
+        require_channel_bound_app(&running, "vm-1a2b", &sha, &at_least(3)).unwrap();
+        assert!(require_channel_bound_app(&running, "vm-1a2b", &sha, &at_least(4)).is_err());
+        assert!(require_channel_bound_app(&running, "other-vm", &sha, &at_least(3)).is_err());
         assert!(
-            require_channel_bound_app(&running, "vm-1a2b", &sha, &GuestFloor::Given(4)).is_err()
-        );
-        assert!(
-            require_channel_bound_app(&running, "other-vm", &sha, &GuestFloor::Given(3)).is_err()
-        );
-        assert!(
-            require_channel_bound_app(&running, "vm-1a2b", &"dd".repeat(32), &GuestFloor::Given(3))
-                .is_err()
+            require_channel_bound_app(&running, "vm-1a2b", &"dd".repeat(32), &at_least(3)).is_err()
         );
 
         let mut unbound = running.clone();
         unbound.facts.channel_bound = Some(false);
-        assert!(
-            require_channel_bound_app(&unbound, "vm-1a2b", &sha, &GuestFloor::Given(3)).is_err()
-        );
+        assert!(require_channel_bound_app(&unbound, "vm-1a2b", &sha, &at_least(3)).is_err());
 
         let mut foreign_obs = running.clone();
         foreign_obs.facts.observation.as_mut().unwrap().foreign = 1;
-        assert!(
-            require_channel_bound_app(&foreign_obs, "vm-1a2b", &sha, &GuestFloor::Given(3))
-                .is_err()
-        );
+        assert!(require_channel_bound_app(&foreign_obs, "vm-1a2b", &sha, &at_least(3)).is_err());
 
         let mut wrong_runner = running.clone();
         wrong_runner.facts.observation.as_mut().unwrap().runner =
             "hippius-app-runner/0.0.1".to_owned();
-        assert!(
-            require_channel_bound_app(&wrong_runner, "vm-1a2b", &sha, &GuestFloor::Given(3))
-                .is_err()
-        );
+        assert!(require_channel_bound_app(&wrong_runner, "vm-1a2b", &sha, &at_least(3)).is_err());
 
         let mut wrong_transform = running.clone();
         wrong_transform
@@ -364,22 +452,17 @@ mod tests {
             .unwrap()
             .transform_v = 99;
         assert!(
-            require_channel_bound_app(&wrong_transform, "vm-1a2b", &sha, &GuestFloor::Given(3))
-                .is_err()
+            require_channel_bound_app(&wrong_transform, "vm-1a2b", &sha, &at_least(3)).is_err()
         );
 
         let mut no_obs = running.clone();
         no_obs.facts.observation = None;
-        assert!(
-            require_channel_bound_app(&no_obs, "vm-1a2b", &sha, &GuestFloor::Given(3)).is_err()
-        );
+        assert!(require_channel_bound_app(&no_obs, "vm-1a2b", &sha, &at_least(3)).is_err());
 
         let mut launched = running.clone();
         launched.level = Level::Launched;
         launched.facts.guest_release = None;
-        assert!(
-            require_channel_bound_app(&launched, "vm-1a2b", &sha, &GuestFloor::Given(1)).is_err()
-        );
+        assert!(require_channel_bound_app(&launched, "vm-1a2b", &sha, &at_least(1)).is_err());
         launched.failed_step = Some(Step::Running);
         launched.reason = Some("runner is awaiting-secrets".to_owned());
         let err = render_verdict(&json_ctx, &launched).unwrap_err();
@@ -391,14 +474,10 @@ mod tests {
         failed.failed_step = None;
         failed.reason = None;
         assert!(render_verdict(&json_ctx, &failed).is_err());
-        assert!(
-            require_channel_bound_app(&failed, "vm-1a2b", &sha, &GuestFloor::Given(0)).is_err()
-        );
+        assert!(require_channel_bound_app(&failed, "vm-1a2b", &sha, &at_least(0)).is_err());
         failed.failed_step = Some(Step::Chain);
         failed.reason = Some("invalid VCEK signature".to_owned());
         assert!(render_verdict(&json_ctx, &failed).is_err());
-        assert!(
-            require_channel_bound_app(&failed, "vm-1a2b", &sha, &GuestFloor::Given(0)).is_err()
-        );
+        assert!(require_channel_bound_app(&failed, "vm-1a2b", &sha, &at_least(0)).is_err());
     }
 }

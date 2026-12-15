@@ -215,6 +215,7 @@ fn example_home() -> Home {
     home.file("cloudflare.json", br#"{"api_token":"cf-example-token"}"#);
     home.file("compose.yaml", b"services:\n  web:\n    image: nginx\n");
     home.file("secrets.json", br#"{"DB_PASSWORD":"example"}"#);
+    home.file("app-env.json", br#"{"DB_PASSWORD":"example"}"#);
     home.file(
         "zone.txt",
         b"$ORIGIN example.com.\n@ 300 IN A 203.0.113.10\n",
@@ -345,8 +346,9 @@ const WRITES_A_FILE: [&str; 2] = ["--secret-file", "--output-file"];
 /// The file flags read as a private file (owner-only mode) and then parsed: the config file
 /// passes the mode check and is refused by its shape (a TOML file is not a JSON object, nor a
 /// phrase), not by name, and nothing of it is quoted.
-const READ_AS_A_PRIVATE_FILE: [&str; 5] = [
+const READ_AS_A_PRIVATE_FILE: [&str; 6] = [
     "--credentials-file",
+    "--env-file",
     "--secrets-file",
     "--owner-key-file",
     "--cluster-key-file",

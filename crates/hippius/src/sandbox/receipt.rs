@@ -1,6 +1,10 @@
-//! Hardware-attested confidential sandbox execution receipts (`hippius.sandbox-exec-receipt.v1`):
-//! Ed25519 owner signing (`HIPPIUS_SANDBOX_EXEC_RECEIPT_V1`) after verified RA-TLS mTLS command
-//! execution and offline AMD SEV-SNP (`ARK -> ASK -> VCEK -> report`) + Ed25519 verification.
+//! Confidential sandbox execution receipts (`hippius.sandbox-exec-receipt.v1`): the sandbox
+//! owner's signed statement of one command run, its exit code, and its input and output digests,
+//! carried with the sandbox's AMD SEV-SNP attestation evidence.
+//!
+//! The client that ran the command signs the receipt with the owner's Ed25519 key
+//! (`HIPPIUS_SANDBOX_EXEC_RECEIPT_V1`); the guest signs nothing in it. So a verifier names the
+//! owner key it trusts, and the verdict says what that owner states.
 
 #![forbid(unsafe_code)]
 
@@ -8,7 +12,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use super::{AgentExecResult, SandboxAttestationPolicy, SandboxOwnerKey, verify_attestation_block};
-use crate::app_verify::amd::{TrustRoots, ct_eq};
+use crate::app_verify::amd::{ChainTime, TrustRoots, ct_eq};
 use crate::app_verify::owner::decode_hex32_lower;
 use crate::digest::sha256_hex;
 use crate::encode::hex;
@@ -16,7 +20,7 @@ use crate::error::{Error, Failure, Result};
 use crate::routes::sandboxes::{SandboxAttestationView, SandboxStatus, SandboxView};
 use crate::time::rfc3339_seconds;
 
-/// Schema identifier of a hardware-attested sandbox execution receipt.
+/// Schema identifier of a sandbox execution receipt.
 pub const SANDBOX_EXEC_RECEIPT_SCHEMA: &str = "hippius.sandbox-exec-receipt.v1";
 
 /// Domain tag bound into the Ed25519 execution receipt signature.
@@ -47,7 +51,10 @@ pub struct SandboxReceiptInput<'a> {
 /// Portable JSON execution receipt bundling raw AMD SEV-SNP hardware attestation evidence,
 /// pinned RA-TLS identity, command/input/output SHA-256 digests, and the owner's Ed25519
 /// `HIPPIUS_SANDBOX_EXEC_RECEIPT_V1` signature.
+///
+/// A field this type does not name is refused: the signature covers the named fields only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SandboxExecReceipt {
     /// Receipt schema version (`"hippius.sandbox-exec-receipt.v1"`).
     pub schema: String,
@@ -233,8 +240,9 @@ pub fn sign_sandbox_exec_receipt(input: &SandboxReceiptInput<'_>) -> Result<Sand
 
 /// Verifies a `hippius.sandbox-exec-receipt.v1` JSON receipt offline against the built-in AMD
 /// SEV-SNP root certificates (`ARK -> ASK -> VCEK -> snp_report_b64`, `DEBUG=0`, `VMPL=0`, strict
-/// TCB floor, `REPORT_DATA -> ratls_spki_sha256` binding) and verifies the owner's Ed25519
-/// `HIPPIUS_SANDBOX_EXEC_RECEIPT_V1` signature.
+/// TCB floor, `REPORT_DATA -> ratls_spki_sha256` binding) and verifies the Ed25519
+/// `HIPPIUS_SANDBOX_EXEC_RECEIPT_V1` signature of the owner `expected_owner_pk` names (64
+/// lowercase hex), the key the verifier trusts.
 ///
 /// # Errors
 ///
@@ -243,7 +251,7 @@ pub fn sign_sandbox_exec_receipt(input: &SandboxReceiptInput<'_>) -> Result<Sand
 pub fn verify_sandbox_exec_receipt(
     receipt_json: &[u8],
     policy: &SandboxAttestationPolicy,
-    expected_owner_pk: Option<&str>,
+    expected_owner_pk: &str,
 ) -> Result<SandboxReceiptVerdict> {
     verify_sandbox_exec_receipt_with_roots(
         receipt_json,
@@ -263,7 +271,7 @@ pub fn verify_sandbox_exec_receipt(
 pub fn verify_sandbox_exec_receipt_with_roots(
     receipt_json: &[u8],
     policy: &SandboxAttestationPolicy,
-    expected_owner_pk: Option<&str>,
+    expected_owner_pk: &str,
     roots: &TrustRoots,
 ) -> Result<SandboxReceiptVerdict> {
     let receipt: SandboxExecReceipt = serde_json::from_slice(receipt_json)
@@ -304,8 +312,13 @@ pub fn verify_sandbox_exec_receipt_with_roots(
         converted_vm_id: None,
         converted_at: None,
     };
-    let (_spki, product) =
-        verify_attestation_block(&view, &att, &receipt.owner_public_key_hex, roots, policy)?;
+    let (_spki, product) = verify_attestation_block(
+        &view,
+        &att,
+        &receipt.owner_public_key_hex,
+        (roots, ChainTime::Recorded),
+        policy,
+    )?;
 
     let signature = Signature::from_bytes(&sig_bytes);
     let transcript = canonical_receipt_transcript(&receipt);
@@ -340,7 +353,7 @@ pub fn verify_sandbox_exec_receipt_with_roots(
 
 fn validate_receipt_envelope(
     receipt: &SandboxExecReceipt,
-    expected_owner_pk: Option<&str>,
+    expected_owner_pk: &str,
 ) -> Result<(VerifyingKey, [u8; 64])> {
     if receipt.schema != SANDBOX_EXEC_RECEIPT_SCHEMA {
         return Err(receipt_err(format!(
@@ -371,15 +384,12 @@ fn validate_receipt_envelope(
     }
     let owner_pk_bytes = decode_hex32_lower(&receipt.owner_public_key_hex)
         .ok_or_else(|| receipt_err("`owner_public_key_hex` is not 64 lowercase hex"))?;
-    if let Some(want_hex) = expected_owner_pk {
-        let want_bytes = decode_hex32_lower(want_hex).ok_or_else(|| {
-            receipt_err("`--expected-owner-pk` must be 64 lowercase hex characters")
-        })?;
-        if !ct_eq(&owner_pk_bytes, &want_bytes) {
-            return Err(receipt_err(
-                "receipt `owner_public_key_hex` does not match `--expected-owner-pk`",
-            ));
-        }
+    let want_bytes = decode_hex32_lower(expected_owner_pk)
+        .ok_or_else(|| receipt_err("`--expected-owner-pk` must be 64 lowercase hex characters"))?;
+    if !ct_eq(&owner_pk_bytes, &want_bytes) {
+        return Err(receipt_err(
+            "receipt `owner_public_key_hex` does not match `--expected-owner-pk`",
+        ));
     }
     for (label, digest) in [
         ("stdin_sha256", &receipt.stdin_sha256),
@@ -505,9 +515,9 @@ mod tests {
 
     use super::*;
     use crate::app_verify::amd::Product;
-    use crate::app_verify::amd::tests::SyntheticAmd;
+    use crate::app_verify::amd::tests::{PAST, SyntheticAmd, VALID};
     use crate::app_verify::ratls::inspect_leaf;
-    use crate::sandbox::compute_sandbox_report_data;
+    use crate::sandbox::{compute_sandbox_report_data, verify_sandbox_tunnel_attestation};
     use crate::view::view_of;
 
     #[test]
@@ -522,7 +532,8 @@ mod tests {
         let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
         let agent_leaf = inspect_leaf(agent_cert.as_ref(), &algs).unwrap();
 
-        let amd = SyntheticAmd::new(Product::Genoa);
+        // The VCEK has expired since: a receipt is a record of a run, and stays valid.
+        let amd = SyntheticAmd::valid_in(Product::Genoa, [VALID, VALID, PAST]);
         let vm_id = "vm-sbx-rcpt-1";
         let kem_pk = [0x44_u8; 32];
         let server_nonce = [0x55_u8; 32];
@@ -561,6 +572,9 @@ mod tests {
             }
         });
         let view: SandboxView = view_of(&doc);
+        let live = verify_sandbox_tunnel_attestation(&view, &owner.public_key_hex(), &amd.roots);
+        let expired = live.unwrap_err();
+        assert!(expired.message().contains("the VCEK"), "{expired}");
         let exec_res = AgentExecResult {
             exit_code: Some(0),
             signal: None,
@@ -599,7 +613,7 @@ mod tests {
         let verdict = verify_sandbox_exec_receipt_with_roots(
             &raw_json,
             &policy,
-            Some(&owner.public_key_hex()),
+            &owner.public_key_hex(),
             &amd.roots,
         )
         .unwrap();
@@ -609,8 +623,12 @@ mod tests {
 
         // Builtin AMD roots reject the synthetic VCEK chain (covers verify_sandbox_exec_receipt).
         assert!(
-            verify_sandbox_exec_receipt(&raw_json, &SandboxAttestationPolicy::default(), None)
-                .is_err()
+            verify_sandbox_exec_receipt(
+                &raw_json,
+                &SandboxAttestationPolicy::default(),
+                &owner.public_key_hex()
+            )
+            .is_err()
         );
 
         // Also cover exit_code == None and optional fields == None in transcript.
@@ -656,7 +674,7 @@ mod tests {
         let v2 = verify_sandbox_exec_receipt_with_roots(
             &r2_bytes,
             &SandboxAttestationPolicy::default(),
-            None,
+            &owner.public_key_hex(),
             &amd.roots,
         )
         .unwrap();
@@ -740,7 +758,7 @@ mod tests {
             verify_sandbox_exec_receipt_with_roots(
                 b"{bad",
                 &SandboxAttestationPolicy::default(),
-                None,
+                &owner.public_key_hex(),
                 &amd.roots,
             )
             .is_err()
@@ -749,7 +767,7 @@ mod tests {
             verify_sandbox_exec_receipt_with_roots(
                 &raw_json,
                 &SandboxAttestationPolicy::default(),
-                Some("not-hex"),
+                "not-hex",
                 &amd.roots,
             )
             .is_err()
@@ -758,7 +776,7 @@ mod tests {
             verify_sandbox_exec_receipt_with_roots(
                 &raw_json,
                 &SandboxAttestationPolicy::default(),
-                Some(&"11".repeat(32)),
+                &"11".repeat(32),
                 &amd.roots,
             )
             .is_err()
@@ -789,11 +807,63 @@ mod tests {
                 verify_sandbox_exec_receipt_with_roots(
                     &bytes,
                     &SandboxAttestationPolicy::default(),
-                    None,
+                    // The key it names, so a changed owner key is refused on its own account too.
+                    &tampered.owner_public_key_hex,
                     &amd.roots,
                 )
                 .is_err()
             );
         }
+    }
+    /// Every field a receipt has had since 0.25.0, as that release wrote them, nulls included.
+    const RECEIPT_0_25: &str = r#"{
+  "schema": "hippius.sandbox-exec-receipt.v1",
+  "sandbox_id": "sbx_rcpt_1",
+  "vm_id": "vm-sbx-rcpt-1",
+  "product": "Genoa",
+  "measurement": "ab",
+  "owner_public_key_hex": "cd",
+  "agent_ed25519_pk": "ef",
+  "ratls_spki_sha256": "01",
+  "ratls_cert_b64": null,
+  "secrets_kem_pk_b64": "AA==",
+  "attest_nonce": null,
+  "measured_cmdline": "console=ttyS0",
+  "snp_report_b64": "AA==",
+  "vcek_cert_b64": "AA==",
+  "argv": ["uname", "-a"],
+  "cwd": null,
+  "stdin_sha256": "02",
+  "stdout_sha256": "03",
+  "stderr_sha256": "04",
+  "exit_code": null,
+  "signal": null,
+  "timed_out": false,
+  "truncated": false,
+  "duration_ms": 42,
+  "executed_at": "2026-12-13T10:00:00Z",
+  "signature_domain": "HIPPIUS_SANDBOX_EXEC_RECEIPT_V1",
+  "signature_hex": "05"
+}"#;
+
+    #[test]
+    fn a_receipt_of_0_25_0_parses_and_one_with_another_field_is_refused() {
+        let receipt: SandboxExecReceipt = serde_json::from_str(RECEIPT_0_25).unwrap();
+        // This release writes the same document, field for field.
+        assert_eq!(
+            serde_json::to_string_pretty(&receipt).unwrap(),
+            RECEIPT_0_25.replace(r#"["uname", "-a"]"#, "[\n    \"uname\",\n    \"-a\"\n  ]")
+        );
+
+        let noted = RECEIPT_0_25.replacen('{', r#"{"note": "approved","#, 1);
+        let error = verify_sandbox_exec_receipt(
+            noted.as_bytes(),
+            &SandboxAttestationPolicy::default(),
+            &"cd".repeat(32),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), crate::Code::Validation);
+        let message = error.message();
+        assert!(message.contains("unknown field `note`"), "{message}");
     }
 }

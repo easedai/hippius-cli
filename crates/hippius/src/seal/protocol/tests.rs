@@ -6,7 +6,7 @@ use std::time::Duration;
 use sha2::{Sha256, Sha384};
 
 use super::*;
-use crate::app_verify::amd::tests::SyntheticAmd;
+use crate::app_verify::amd::tests::{PAST, SyntheticAmd, VALID};
 use crate::app_verify::digest::tests::synthetic_ovmf;
 use crate::seal::grammar::{GuardianEndpoint, encode_guardian_ep_token};
 use crate::seal::hpke::derive_x25519_keypair;
@@ -892,7 +892,16 @@ fn build_report_chain_and_tcb_denials(
     amd: &SyntheticAmd,
     meas: [u8; 48],
 ) -> Vec<(CaseFn<'_>, GuardianDenyReason)> {
+    let past = SyntheticAmd::valid_in(Product::Genoa, [VALID, VALID, PAST]);
     vec![
+        (
+            Box::new(move |r| {
+                let rd = guardian_report_data(&r.nonce, "vm-1", &r.guest_pub, Some(1)).unwrap();
+                r.snp_report = past.sign_report(meas, rd, 0x3_0000, 0);
+                r.vcek_chain = [past.vcek_der, past.ask_der].concat();
+            }),
+            GuardianDenyReason::BadChain,
+        ),
         (
             Box::new(move |r| r.snp_report = amd.sign_report(meas, [0xff; 64], 0x3_0000, 0)),
             GuardianDenyReason::BadReport,

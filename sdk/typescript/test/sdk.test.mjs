@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,10 +14,14 @@ const FAKE_HIPPIUS = `#!/usr/bin/env node
 const fs = require("node:fs");
 const logPath = process.env.FAKE_HIPPIUS_LOG;
 const args = process.argv.slice(2);
+const envFile = args.find((a) => a.startsWith("--env-file="))?.slice("--env-file=".length) ?? null;
 fs.appendFileSync(logPath, JSON.stringify({
   argv: args,
   hasToken: Boolean(process.env.HIPPIUS_TOKEN),
   tokenOrigin: process.env.HIPPIUS_TOKEN_ORIGIN || null,
+  envFile,
+  envMode: envFile && fs.statSync(envFile).mode & 0o777,
+  env: envFile && JSON.parse(fs.readFileSync(envFile, "utf8")),
 }) + "\\n");
 
 const idx = args.indexOf("sandbox");
@@ -179,6 +183,37 @@ if (sub === "create") {
 }
 `;
 
+test("env values go in a private file that is removed", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hippius-ts-sdk-env-"));
+  const logPath = path.join(tmpDir, "calls.jsonl");
+  const binPath = path.join(tmpDir, "fake-hippius.js");
+  fs.writeFileSync(binPath, FAKE_HIPPIUS, { mode: 0o700 });
+  process.env.FAKE_HIPPIUS_LOG = logPath;
+  try {
+    const env = { API_SECRET: "top_secret", TEXT: 'two\nlines "\u00e9"' };
+    const sbx = await Sandbox.create({ hippiusBin: binPath, env });
+    await sbx.exec(["true"], { env });
+    await sbx.execDetach(["true"], { env });
+    await assert.rejects(sbx.exec(["fail-cmd"], { env }), HippiusError);
+    await sbx.exec(["true"], { env: {} });
+
+    const calls = fs.readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const without = calls.pop();
+    assert.equal(calls.length, 4);
+    for (const call of calls) {
+      assert.ok(!JSON.stringify(call.argv).includes("top_secret"));
+      assert.ok(!call.argv.some((arg) => arg.startsWith("--env=")));
+      assert.deepEqual(call.env, env);
+      assert.equal(call.envMode, 0o600);
+      assert.ok(!fs.existsSync(path.dirname(call.envFile)));
+    }
+    assert.equal(without.envFile, null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    delete process.env.FAKE_HIPPIUS_LOG;
+  }
+});
+
 test("Sandbox TypeScript SDK covers lifecycle, jobs, files, receipts, AsyncDisposable, and token hygiene", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hippius-ts-sdk-"));
   const logPath = path.join(tmpDir, "calls.jsonl");
@@ -294,6 +329,7 @@ test("Sandbox TypeScript SDK covers lifecycle, jobs, files, receipts, AsyncDispo
     });
     assert.equal(verdict.verified, true);
     assert.equal(verdict.product, "Genoa");
+    await assert.rejects(Sandbox.verifyReceipt("rcpt.json", { hippiusBin: binPath }), TypeError);
 
     // Fallback id, string command shell mode, direct + ownerKeyFile flags, and input validation
     assert.throws(() => new Sandbox({ sandbox_id: "" }), TypeError);
@@ -442,6 +478,53 @@ test("@hippius/sandbox loads cleanly via node_modules package resolution (symlin
       encoding: "utf8",
     });
     assert.equal(outReal, "PKG_OK");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("a signal removes the environment files and leaves the end to the program's own listener", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "hippius-ts-signal-"));
+  try {
+    const bin = path.join(tmpDir, "hippius");
+    fs.writeFileSync(bin, "#!/bin/sh\nexec sleep 5\n", { mode: 0o755 });
+    const temp = path.join(tmpDir, "tmp");
+    fs.mkdirSync(temp);
+    const calls = 12;
+    const written = () =>
+      fs.readdirSync(temp).filter((dir) => fs.existsSync(path.join(temp, dir, "env.json"))).length;
+    const own = (add) =>
+      `process.${add}("SIGTERM", () => setTimeout(() => { console.log("closed"); process.exit(7); }, 100));`;
+    for (const [listener, ended, printed] of [
+      ["", [null, "SIGTERM"], ""],
+      [own("on"), [7, null], "closed\n"],
+      [own("once"), [7, null], "closed\n"],
+    ]) {
+      const script = [
+        `import { Sandbox } from ${JSON.stringify(path.join(SDK_ROOT, "src", "index.js"))};`,
+        listener,
+        `const sbx = new Sandbox({ sandbox_id: "sbx_1" }, { hippiusBin: ${JSON.stringify(bin)} });`,
+        `const call = () => sbx.exec(["true"], { env: { NAME: "value" } }).catch(() => {});`,
+        `await Promise.all(Array.from({ length: ${calls} }, call));`,
+      ].join("\n");
+      const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+        env: { ...process.env, TMPDIR: temp },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => (stdout += chunk));
+      child.stderr.on("data", (chunk) => (stderr += chunk));
+      const exit = new Promise((resolve) => child.on("close", (...how) => resolve(how)));
+      for (let i = 0; i < 400 && written() < calls; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(written(), calls);
+      child.kill("SIGTERM");
+      assert.deepEqual(await exit, ended);
+      assert.deepEqual([stdout, stderr], [printed, ""]);
+      assert.deepEqual(fs.readdirSync(temp), []);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -16,6 +16,7 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  isTurnedOn,
   MIN_CLI_VERSION,
   PINNED_CLI_VERSION,
   PINNED_TARBALL_SHA256,
@@ -178,6 +179,15 @@ test("release pin is either absent or complete, and server.json agrees with it",
   assert.equal(compareSemver(MIN_CLI_VERSION, "0.28.0"), 1, "0.28.0 only ships hipc");
   assert.ok(compareSemver(PINNED_CLI_VERSION, MIN_CLI_VERSION) >= 0);
   assert.deepEqual([pypi.version, command], [PINNED_CLI_VERSION, "hippius"]);
+});
+
+test("isTurnedOn reads the install switches as install.sh does", () => {
+  for (const off of [undefined, "", "0", "false", "No", "OFF"]) {
+    assert.equal(isTurnedOn(off), false, String(off));
+  }
+  for (const on of ["1", "true", "yes", "on", "0\n", "2"]) {
+    assert.equal(isTurnedOn(on), true, on);
+  }
 });
 
 test("resolvePlatformTarget maps supported OS and architectures", () => {

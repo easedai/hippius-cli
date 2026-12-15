@@ -2918,7 +2918,8 @@ sandbox_dry_runs() {
     -- hippius --output text sandbox delete "$sandbox" --yes --dry-run
   step dry-run ok "Preview verifying a receipt" \
     "see what a verification reads; it runs on this machine and sends nothing in any case" \
-    -- hippius --output text sandbox verify-receipt --receipt-file "$H/receipt.json" --dry-run
+    -- hippius --output text sandbox verify-receipt --receipt-file "$H/receipt.json" \
+    --expected-owner-pk 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --dry-run
 }
 
 # The spend tier's sandbox: the smallest flavor, with a lifetime of SANDBOX_TTL seconds, so

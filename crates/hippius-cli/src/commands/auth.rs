@@ -100,7 +100,14 @@ fn login(
                 flag: "--token-file",
                 what: "token",
             };
-            Token::new(&Zeroizing::new(input.read_secret()?), &input.source())?
+            let token = Token::new(&Zeroizing::new(input.read_secret()?), &input.source())?;
+            if let Some(mode) = input.mode_open_to_others() {
+                ctx.run_warning(&format!(
+                    "the file `--token-file` names has mode {mode:04o}, so other users of this \
+                     machine may read the token in it; run `chmod 600` on it, or remove it"
+                ));
+            }
+            token
         }
         // A dry run sends nothing and needs no token (tenet 5), so nobody is asked for one: it
         // says whether a stored token would be replaced by whether one is stored at all.

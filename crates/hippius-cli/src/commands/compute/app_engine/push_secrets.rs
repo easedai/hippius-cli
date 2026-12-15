@@ -8,9 +8,9 @@ use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use hippius::app_verify::{
-    CertExtension, Channel, Evidence, ExpectedCompose, IpGate, Level, NonceSource, OwnerHttpError,
-    OwnerKey, RaTlsChannel, SpkiSource, VerifyInput, builtin_kernel_table, draw_nonce,
-    fetch_ratls_evidence_gated, grammar, load_secrets_payload, quote, verify,
+    CertExtension, ChainTime, Channel, Evidence, ExpectedCompose, IpGate, Level, NonceSource,
+    OwnerHttpError, OwnerKey, RaTlsChannel, SpkiSource, VerifyInput, builtin_kernel_table,
+    draw_nonce, fetch_ratls_evidence_gated, grammar, load_secrets_payload, quote, verify,
 };
 use hippius::routes::compute::{self, Vm, VmStatus};
 use hippius::{Client, Error, Failure, Result, SideEffects, phrase, sha256_hex, view_of};
@@ -19,8 +19,9 @@ use serde_json::{Value, json};
 use super::dry_run::{EvidenceAt, OwnerCalls, RelayPlan, relay_dry_run};
 use super::relay::{
     GuestFloor, RelayConfig, RelayWarm, app_request, head_request, index_request, owner_http_error,
+    public_ip,
 };
-use super::verdict::require_channel_bound_app;
+use super::verdict::{require_channel_bound_app, warn_if_floor_is_behind};
 use super::verify::transport_err;
 use super::{APPS_LIST_COMMAND, Compose, read_compose, unavailable_hint};
 use crate::cli::AppPushSecrets;
@@ -152,7 +153,6 @@ pub(super) fn push_secrets_with(
             let plan = RelayPlan {
                 vm_id,
                 index_first: true,
-                reads_floor: args.min_guest_release.is_none(),
                 warms_latest: true,
                 evidence_at: EvidenceAt::Tls,
                 owner: OwnerCalls::PushSecrets {
@@ -227,9 +227,8 @@ fn wait_for_public_ip(
                 "run `{APPS_LIST_COMMAND}` or `hippius compute app-engine apps get {vm_id}`"
             )));
         }
-        let app: compute::App = view_of(&doc);
-        if let Some(ip) = app.public_ip.filter(|s| !s.is_empty()) {
-            return Ok(ip);
+        if let Some(ip) = public_ip(&view_of(&doc))? {
+            return Ok(ip.to_string());
         }
         let now = Instant::now();
         if now + POLL_INTERVAL >= deadline {
@@ -355,6 +354,7 @@ impl RelayRun<'_> {
             ovmf_images: &warmed.ovmf_images,
             fetched_vceks: &warmed.fetched_vceks,
             roots: &self.cfg.roots,
+            chain_time: ChainTime::live_now().map_err(Error::internal)?,
             kernel_table: &kernel_table,
             kernel_table_sha256: &kernel_sha,
             allow_unknown_kernel: false,
@@ -365,6 +365,7 @@ impl RelayRun<'_> {
             drop(session);
             return Err(err);
         }
+        warn_if_floor_is_behind(self.ctx, &verdict, &self.min_guest_release);
         let state = verdict
             .facts
             .observation
@@ -460,6 +461,7 @@ impl RelayRun<'_> {
                         ovmf_images: &warmed.ovmf_images,
                         fetched_vceks: &warmed.fetched_vceks,
                         roots: &self.cfg.roots,
+                        chain_time: ChainTime::live_now().map_err(Error::internal)?,
                         kernel_table: &kernel_table,
                         kernel_table_sha256: &kernel_sha,
                         allow_unknown_kernel: false,
@@ -871,7 +873,11 @@ mod tests {
                 cfg: &cfg,
                 warm,
                 gate: IpGate::with_timings(cfg.poll_gap, cfg.pre_keep_pause),
-                min_guest_release: GuestFloor::Given(0),
+                min_guest_release: GuestFloor {
+                    given: Some(0),
+                    newest: std::collections::BTreeMap::new(),
+                    partial: false,
+                },
             };
             let error = run
                 .wait_for_awaiting_secrets("vm-1a2b", &ip, Instant::now())

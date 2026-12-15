@@ -711,7 +711,7 @@ scenario sandbox: confidential sandboxes: the reads and every dry run; one is la
   [dry-run] hippius --output text sandbox start <sandbox> --yes --dry-run
   [dry-run] hippius --output text sandbox convert-to-vm <sandbox> --yes --dry-run
   [dry-run] hippius --output text sandbox delete <sandbox> --yes --dry-run
-  [dry-run] hippius --output text sandbox verify-receipt --receipt-file ~/receipt.json --dry-run
+  [dry-run] hippius --output text sandbox verify-receipt --receipt-file ~/receipt.json --expected-owner-pk 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef --dry-run
   [check] no step output holds the owner key
   [local] hippius --output text auth logout --local-only --yes
   [check] the config file no longer holds the token

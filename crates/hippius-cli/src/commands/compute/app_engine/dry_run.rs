@@ -51,8 +51,6 @@ pub(super) struct RelayPlan<'a> {
     pub(super) vm_id: &'a str,
     /// `push-secrets` reads the index before the app; the others read the app first.
     pub(super) index_first: bool,
-    /// No `--min-guest-release`: every indexed manifest is read for the default floor.
-    pub(super) reads_floor: bool,
     /// The newest manifest and its OVMF image are read before the VM (`logs`, `push-secrets`).
     pub(super) warms_latest: bool,
     pub(super) evidence_at: EvidenceAt,
@@ -73,11 +71,11 @@ pub(super) fn relay_dry_run(
         }
         Ok(doc)
     };
-    let manifest = |placeholder: &str| {
+    let manifest = || {
         let name = format!("{STAND_IN}.json");
         api(
             &Request::to(&compute::APP_ENGINE_MANIFEST, [&name]),
-            placeholder,
+            "<each indexed manifest's SHA-256>",
         )
     };
     let ovmf = || {
@@ -109,13 +107,8 @@ pub(super) fn relay_dry_run(
     }
     requests.push(ctx.describe(client, &index_request())?);
     requests.push(ctx.describe(client, &head_request())?);
-    if plan.reads_floor {
-        requests.push(manifest("<each indexed manifest's SHA-256>")?);
-    }
+    requests.push(manifest()?);
     if plan.warms_latest {
-        if !plan.reads_floor {
-            requests.push(manifest("<the newest indexed manifest's SHA-256>")?);
-        }
         requests.push(ovmf()?);
     }
     if plan.index_first {
@@ -126,9 +119,6 @@ pub(super) fn relay_dry_run(
         // While the VM is not yet answering, each failed evidence poll reads the runtime.
         let runtime = Request::to(&compute::APP_ENGINE_RUNTIME, [&plan.vm_id]);
         requests.push(ctx.describe(client, &runtime)?);
-    }
-    if !plan.reads_floor {
-        requests.push(manifest("<the evidence's manifest SHA-256>")?);
     }
     if !plan.warms_latest {
         requests.push(ovmf()?);

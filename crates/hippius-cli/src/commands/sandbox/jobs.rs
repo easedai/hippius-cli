@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use hippius::app_verify::{TrustRoots, to_b64};
 use hippius::routes::sandboxes;
-use hippius::sandbox::{AgentExecRequest, SandboxAgentClient};
+use hippius::sandbox::{AgentExecRequest, AgentExecResult, SandboxAgentClient};
 use hippius::{Error, Failure, Request, Result, SideEffects, phrase};
 use serde_json::{Value, json};
 
@@ -23,17 +23,44 @@ use crate::output;
 
 const JOB_LOG_MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 const JOB_NOT_FOUND_EXIT: i64 = 44;
+/// The exit code of every script when `jobs_root_sh` refuses the jobs directory.
+const JOBS_ROOT_REFUSED_EXIT: i64 = 45;
+
+/// The POSIX `sh` function `check_root`, shared by every script: exits `45` unless the jobs
+/// directory `$root` is a directory, not a symlink to one, that the current user owns and no other
+/// user can enter, as the launcher makes it. `ls -ldn` gives both in every POSIX userland, where
+/// `stat` has no common syntax.
+macro_rules! jobs_root_sh {
+    () => {
+        r#"
+root=/tmp/.hippius-jobs
+check_root() {
+  if [ ! -L "$root" ] && [ -d "$root" ]; then
+    set -- $(ls -ldn "$root")
+    case "$1" in
+      drwx------*) [ "$3" != "$(id -u)" ] || return 0 ;;
+    esac
+  fi
+  exit 45
+}
+"#
+    };
+}
 
 /// POSIX `sh` launcher that records `meta.json` from stdin without shell expansion, detaches a
 /// background session/process group writing `stdout.log`, `stderr.log`, and atomic `exit_code`,
 /// and prints the detached `pid`.
-const DETACH_LAUNCH_SH: &str = r#"
+const DETACH_LAUNCH_SH: &str = concat!(
+    jobs_root_sh!(),
+    r#"
 set -eu
 umask 077
 job_id="$1"
 shift
-dir="/tmp/.hippius-jobs/$job_id"
-mkdir -p "$dir"
+dir="$root/$job_id"
+mkdir "$root" 2>/dev/null || true
+check_root
+mkdir "$dir"
 cat >"$dir/meta.json"
 : >"$dir/stdout.log"
 : >"$dir/stderr.log"
@@ -57,7 +84,8 @@ if [ -r "/proc/$pid/stat" ]; then
 fi
 printf '%s\n' "$pid" >"$dir/pid"
 printf '%s\n' "$pid"
-"#;
+"#
+);
 
 /// The POSIX `sh` function `group_alive`, shared by the scripts that judge whether a job runs:
 /// whether a process of the job's process group `$pid` runs (the launcher starts the job in its
@@ -81,17 +109,27 @@ group_alive() {
     };
 }
 
-/// POSIX `sh` inspector emitting one tab-delimited line per job in `/tmp/.hippius-jobs/`.
+/// POSIX `sh` inspector emitting one tab-delimited line per job in `/tmp/.hippius-jobs/`, for each
+/// directory there whose name is a job id ([`SandboxJobId`]).
 const JOBS_LIST_SH: &str = concat!(
+    jobs_root_sh!(),
     group_alive_sh!(),
     r#"
 set -eu
-[ -d /tmp/.hippius-jobs ] || exit 0
-for dir in /tmp/.hippius-jobs/job_*; do
+LC_ALL=C
+export LC_ALL
+[ -e "$root" ] || [ -L "$root" ] || exit 0
+check_root
+# A record's text without the characters that separate the fields and rows below.
+field() { tr -d '\t\n\r' 2>/dev/null <"$dir/$1" || true; }
+for dir in "$root"/job_*; do
   [ -d "$dir" ] || continue
   jid="${dir##*/}"
-  pid=$(cat "$dir/pid" 2>/dev/null || printf '0')
-  ec=$(cat "$dir/exit_code" 2>/dev/null || true)
+  case "${jid#job_}" in '' | *[!A-Za-z0-9_-]*) continue ;; esac
+  [ "${#jid}" -le 64 ] || continue
+  pid=$(field pid)
+  pid=${pid:-0}
+  ec=$(field exit_code)
   alive=0
   if [ -z "$ec" ] && [ "$pid" -gt 0 ] 2>/dev/null && group_alive; then
     alive=1
@@ -103,7 +141,7 @@ for dir in /tmp/.hippius-jobs/job_*; do
   fi
   killed=0
   [ -f "$dir/killed" ] && killed=1
-  started=$(cat "$dir/started_at" 2>/dev/null || true)
+  started=$(field started_at)
   out_b=$(wc -c <"$dir/stdout.log" 2>/dev/null | tr -d ' ' || printf '0')
   err_b=$(wc -c <"$dir/stderr.log" 2>/dev/null | tr -d ' ' || printf '0')
   meta=$(tr -d '\n\r' <"$dir/meta.json" 2>/dev/null || printf '{}')
@@ -115,12 +153,14 @@ done
 
 /// POSIX `sh` inspector for one `<job_id>` (exits `44` if absent).
 const JOB_GET_SH: &str = concat!(
+    jobs_root_sh!(),
     group_alive_sh!(),
     r#"
 set -eu
 jid="$1"
-dir="/tmp/.hippius-jobs/$jid"
+dir="$root/$jid"
 [ -d "$dir" ] || exit 44
+check_root
 pid=$(cat "$dir/pid" 2>/dev/null || printf '0')
 ec=$(cat "$dir/exit_code" 2>/dev/null || true)
 alive=0
@@ -144,10 +184,13 @@ printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
 );
 
 /// POSIX `sh` log reader for one `<job_id>` (exits `44` if absent).
-const JOB_LOGS_SH: &str = r#"
+const JOB_LOGS_SH: &str = concat!(
+    jobs_root_sh!(),
+    r#"
 set -eu
-dir="/tmp/.hippius-jobs/$1"
+dir="$root/$1"
 [ -d "$dir" ] || exit 44
+check_root
 file="$dir/$2"
 [ -f "$file" ] || exit 0
 if [ -n "$3" ]; then
@@ -155,7 +198,8 @@ if [ -n "$3" ]; then
 else
   cat "$file"
 fi
-"#;
+"#
+);
 
 /// POSIX `sh` (dash, busybox, bash) process-group terminator for one `<job_id>` (exits `44` if
 /// absent). It prints `<pid>\t<outcome>\t<exit_code>\t<killed>`, where the outcome is `0` when it
@@ -167,11 +211,13 @@ fi
 /// compares the runner's `/proc/<pid>/stat` start time with the one recorded at launch, so a
 /// reused pid is never signalled.
 const JOB_KILL_SH: &str = concat!(
+    jobs_root_sh!(),
     group_alive_sh!(),
     r#"
 set -eu
-dir="/tmp/.hippius-jobs/$1"
+dir="$root/$1"
 [ -d "$dir" ] || exit 44
+check_root
 pid=$(cat "$dir/pid" 2>/dev/null || printf '0')
 case "$pid" in '' | *[!0-9]*) pid=0 ;; esac
 ec=$(cat "$dir/exit_code" 2>/dev/null || true)
@@ -265,6 +311,7 @@ pub(super) fn exec_detach(
         &mut super::noop_sink,
         &mut super::noop_sink,
     )?;
+    let res = refuse_jobs_root(sandbox_id, res)?;
     if res.timed_out || res.exit_code != Some(0) {
         return Err(Error::new(
             Failure::Validation,
@@ -288,6 +335,48 @@ pub(super) fn exec_detach(
     })))
 }
 
+/// Runs one of the job scripts in the sandbox, as the `/bin/sh` argv `sh_args`.
+fn run_job_script(
+    agent: &SandboxAgentClient<'_>,
+    sandbox_id: &SandboxId,
+    sh_args: &[String],
+    max_output_bytes: Option<u64>,
+) -> Result<AgentExecResult> {
+    let res = agent.exec(
+        &AgentExecRequest {
+            exec_id: None,
+            cmd: "/bin/sh",
+            args: sh_args,
+            cwd: None,
+            env: &BTreeMap::new(),
+            stdin_b64: None,
+            timeout_s: Some(30),
+            max_output_bytes,
+        },
+        &mut super::noop_sink,
+        &mut super::noop_sink,
+    )?;
+    refuse_jobs_root(sandbox_id, res)
+}
+
+/// The result of a job script, or the error of one that refused the jobs directory.
+fn refuse_jobs_root(sandbox_id: &SandboxId, res: AgentExecResult) -> Result<AgentExecResult> {
+    if res.exit_code != Some(JOBS_ROOT_REFUSED_EXIT) {
+        return Ok(res);
+    }
+    Err(Error::new(
+        Failure::Validation,
+        format!(
+            "`/tmp/.hippius-jobs` in the sandbox `{sandbox_id}` is not a directory that only its \
+             owner, the user commands run as, can enter, so no job is recorded or read there"
+        ),
+    )
+    .with_hint(format!(
+        "look at it with `hippius sandbox exec {sandbox_id} -- ls -ldn /tmp/.hippius-jobs`; once it is \
+         moved away, the next `hippius sandbox exec --detach` makes a new one"
+    )))
+}
+
 fn generate_job_id() -> Result<String> {
     let uuid = hippius::new_idempotency_key()?.replace('-', "");
     Ok(format!("job_{}", &uuid[..24]))
@@ -308,22 +397,8 @@ fn list_jobs(
         AgentStep::DryRun(printed) => return Ok(printed),
         AgentStep::Connected(agent) => agent,
     };
-    let empty_env = BTreeMap::new();
     let sh_args = ["-c".to_owned(), JOBS_LIST_SH.to_owned()];
-    let res = agent.exec(
-        &AgentExecRequest {
-            exec_id: None,
-            cmd: "/bin/sh",
-            args: &sh_args,
-            cwd: None,
-            env: &empty_env,
-            stdin_b64: None,
-            timeout_s: Some(30),
-            max_output_bytes: None,
-        },
-        &mut super::noop_sink,
-        &mut super::noop_sink,
-    )?;
+    let res = run_job_script(&agent, id, &sh_args, None)?;
     if res.timed_out || res.exit_code != Some(0) {
         return Err(Error::new(
             Failure::Unavailable,
@@ -352,27 +427,13 @@ fn get_job(ctx: &Context<'_>, args: &SandboxJobGet, connect: &AgentConnect<'_>) 
         AgentStep::DryRun(printed) => return Ok(printed),
         AgentStep::Connected(agent) => agent,
     };
-    let empty_env = BTreeMap::new();
     let sh_args = [
         "-c".to_owned(),
         JOB_GET_SH.to_owned(),
         "_".to_owned(),
         args.job_id.as_str().to_owned(),
     ];
-    let res = agent.exec(
-        &AgentExecRequest {
-            exec_id: None,
-            cmd: "/bin/sh",
-            args: &sh_args,
-            cwd: None,
-            env: &empty_env,
-            stdin_b64: None,
-            timeout_s: Some(30),
-            max_output_bytes: None,
-        },
-        &mut super::noop_sink,
-        &mut super::noop_sink,
-    )?;
+    let res = run_job_script(&agent, id, &sh_args, None)?;
     if res.exit_code == Some(JOB_NOT_FOUND_EXIT) {
         return Err(job_not_found(id, &args.job_id));
     }
@@ -407,7 +468,6 @@ fn job_logs(
         ("stdout", "stdout.log")
     };
     let tail_arg = args.tail.map_or_else(String::new, |n| n.to_string());
-    let empty_env = BTreeMap::new();
     let sh_args = [
         "-c".to_owned(),
         JOB_LOGS_SH.to_owned(),
@@ -416,20 +476,7 @@ fn job_logs(
         log_file.to_owned(),
         tail_arg,
     ];
-    let res = agent.exec(
-        &AgentExecRequest {
-            exec_id: None,
-            cmd: "/bin/sh",
-            args: &sh_args,
-            cwd: None,
-            env: &empty_env,
-            stdin_b64: None,
-            timeout_s: Some(30),
-            max_output_bytes: Some(JOB_LOG_MAX_OUTPUT_BYTES),
-        },
-        &mut super::noop_sink,
-        &mut super::noop_sink,
-    )?;
+    let res = run_job_script(&agent, id, &sh_args, Some(JOB_LOG_MAX_OUTPUT_BYTES))?;
     if res.exit_code == Some(JOB_NOT_FOUND_EXIT) {
         return Err(job_not_found(id, &args.job_id));
     }
@@ -498,7 +545,6 @@ fn kill_job(
         (args.direct, ctx.request_timeout()),
         connect,
     )?;
-    let empty_env = BTreeMap::new();
     let sh_args = [
         "-c".to_owned(),
         JOB_KILL_SH.to_owned(),
@@ -506,20 +552,7 @@ fn kill_job(
         args.job_id.as_str().to_owned(),
     ];
     ctx.mark_written();
-    let res = agent.exec(
-        &AgentExecRequest {
-            exec_id: None,
-            cmd: "/bin/sh",
-            args: &sh_args,
-            cwd: None,
-            env: &empty_env,
-            stdin_b64: None,
-            timeout_s: Some(30),
-            max_output_bytes: None,
-        },
-        &mut super::noop_sink,
-        &mut super::noop_sink,
-    )?;
+    let res = run_job_script(&agent, id, &sh_args, None)?;
     if res.exit_code == Some(JOB_NOT_FOUND_EXIT) {
         return Err(job_not_found(id, &args.job_id));
     }
@@ -761,6 +794,7 @@ mod tests {
         use std::process::{Command, Stdio};
 
         let script = script.replace("/tmp/.hippius-jobs", root.to_str().unwrap());
+        assert!(script.contains(root.to_str().unwrap()));
         let mut child = Command::new(shell[0])
             .args(&shell[1..])
             .args(["-c", script.as_str(), "_"])
@@ -771,7 +805,8 @@ mod tests {
             .spawn()
             .unwrap();
         if let Some(bytes) = stdin {
-            child.stdin.take().unwrap().write_all(bytes).unwrap();
+            // A script that refuses the jobs directory exits without reading its stdin.
+            drop(child.stdin.take().unwrap().write_all(bytes));
         }
         let out = child.wait_with_output().unwrap();
         (out.status.code(), String::from_utf8(out.stdout).unwrap())
@@ -796,6 +831,111 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn group_alive(pgid: &str) -> bool {
         !group_members(pgid).is_empty()
+    }
+
+    #[test]
+    fn a_refused_jobs_directory_is_a_validation_error_that_names_it() {
+        let sbx = SandboxId::parse("sbx_1").unwrap();
+        let result = |exit_code| AgentExecResult {
+            exit_code: Some(exit_code),
+            signal: None,
+            timed_out: false,
+            truncated: false,
+            duration_ms: Some(1),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+        for passed in [0, JOB_NOT_FOUND_EXIT] {
+            assert!(refuse_jobs_root(&sbx, result(passed)).is_ok());
+        }
+        let refused = refuse_jobs_root(&sbx, result(JOBS_ROOT_REFUSED_EXIT)).unwrap_err();
+        assert_eq!(refused.code(), hippius::Code::Validation);
+        assert!(refused.message().contains("`/tmp/.hippius-jobs`"));
+        assert!(refused.hint().unwrap().contains("sbx_1 -- ls -ldn"));
+    }
+
+    /// Every script uses the jobs directory only when it is the one the launcher makes, and the
+    /// list holds only names that are job ids.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_guest_job_scripts_keep_to_a_private_jobs_directory_and_to_job_ids() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mode = |path: &std::path::Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let scripts: [(&str, &[&str]); 5] = [
+            (JOBS_LIST_SH, &[]),
+            (JOB_GET_SH, &["job_a"]),
+            (JOB_LOGS_SH, &["job_a", "stdout.log", ""]),
+            (JOB_KILL_SH, &["job_a"]),
+            (DETACH_LAUNCH_SH, &["job_new", "true"]),
+        ];
+        for (n, shell) in crate::commands::sandbox::posix_shells()
+            .into_iter()
+            .enumerate()
+        {
+            let dir =
+                std::env::temp_dir().join(format!("hippius-jobs-root-{}-{n}", std::process::id()));
+            drop(std::fs::remove_dir_all(&dir));
+            let root = dir.join("root");
+            std::fs::create_dir_all(root.join("job_a")).unwrap();
+            let codes = |root: &std::path::Path| {
+                scripts.map(|(script, args)| {
+                    run_script(shell, (script, root), args, Some(b"{}".as_slice())).0
+                })
+            };
+
+            // As another hippius left it: mode 0700, one job in it.
+            mode(&root, 0o700);
+            assert_eq!(codes(&root), [Some(0); 5], "{shell:?}");
+            // A job id is recorded once.
+            let (again, _) = run_script(
+                shell,
+                (DETACH_LAUNCH_SH, &root),
+                &["job_new", "true"],
+                Some(b"{}".as_slice()),
+            );
+            assert_ne!(again, Some(0), "{shell:?}");
+
+            for name in [
+                "job_",
+                "job_a b",
+                "job_a\tb",
+                "job_a\nb",
+                "job_\u{e9}",
+                "other",
+            ] {
+                std::fs::create_dir(root.join(name)).unwrap();
+            }
+            std::fs::create_dir(root.join(format!("job_{}", "a".repeat(60)))).unwrap();
+            std::fs::create_dir(root.join(format!("job_{}", "a".repeat(61)))).unwrap();
+            let (_, listed) = run_script(shell, (JOBS_LIST_SH, &root), &[], None);
+            let names: Vec<&str> = listed
+                .lines()
+                .map(|line| line.split('\t').next().unwrap())
+                .collect();
+            let longest = format!("job_{}", "a".repeat(60));
+            assert_eq!(names, ["job_a", longest.as_str(), "job_new"], "{shell:?}");
+
+            let refused = [Some(i32::try_from(JOBS_ROOT_REFUSED_EXIT).unwrap()); 5];
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            assert_eq!(codes(&link), refused, "{shell:?}");
+            for open in [0o750, 0o701, 0o1777] {
+                mode(&root, open);
+                assert_eq!(codes(&root), refused, "{shell:?} {open:o}");
+            }
+            mode(&root, 0o700);
+            let another_user = JOB_GET_SH.replace("$(id -u)", "not-the-owner");
+            let (code, _) = run_script(shell, (&another_user, &root), &["job_a"], None);
+            assert_eq!(code, refused[0], "{shell:?}");
+
+            // No jobs directory yet: an empty list, and no job.
+            let none = run_script(shell, (JOBS_LIST_SH, &dir.join("none")), &[], None);
+            assert_eq!(none, (Some(0), String::new()), "{shell:?}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// Issue #164 and #163: the embedded scripts run under dash and busybox `sh`, and `jobs kill`
@@ -837,6 +977,9 @@ mod tests {
                 done.exists()
             }));
 
+            // Each job is one row, whatever its record holds.
+            let started = "now\tthen\njob d\t7\t0\t\t0\t\t0\t0\t{}\n";
+            std::fs::write(root.join("job_c/started_at"), started).unwrap();
             let (code, listed) = run_script(shell, (JOBS_LIST_SH, &root), &[], None);
             assert_eq!(code, Some(0));
             let statuses: Vec<(String, String)> = listed
