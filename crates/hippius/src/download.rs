@@ -239,4 +239,89 @@ mod tests {
         let error = fetch("not a url", &Allowed::GitHub, 10, Duration::from_secs(1)).unwrap_err();
         assert_eq!(error.code(), crate::Code::Usage);
     }
+
+    /// A server on a loopback port that answers each connection with the next of `answers`,
+    /// as raw bytes, then closes it; `None` reads the request and answers nothing for a second.
+    fn serve(answers: Vec<Option<&'static str>>) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for answer in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request = [0_u8; 4096];
+                drop(stream.read(&mut request));
+                match answer {
+                    Some(answer) => drop(stream.write_all(answer.as_bytes())),
+                    None => std::thread::sleep(Duration::from_secs(1)),
+                }
+            }
+        });
+        origin
+    }
+
+    /// `fetch` of `/x` on a server that gives `answers`, allowed by its origin.
+    fn fetch_from(answers: Vec<Option<&'static str>>, max: u64) -> Result<Vec<u8>> {
+        let origin = serve(answers);
+        let allowed = Allowed::AlsoOrigin(origin.clone());
+        fetch(
+            &format!("{origin}/x"),
+            &allowed,
+            max,
+            Duration::from_millis(300),
+        )
+    }
+
+    /// Each answer a download can get maps to its code: the body within its cap, a redirect
+    /// with nowhere to go, a body over the cap or cut short, 404, 429 and 5xx, another status,
+    /// endless redirects, no answer in time, and no server at all.
+    #[test]
+    fn each_answer_maps_to_its_code() {
+        let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi";
+        assert_eq!(fetch_from(vec![Some(ok)], 10).unwrap(), b"hi");
+        let code = |answers: Vec<Option<&'static str>>, max: u64| {
+            fetch_from(answers, max).unwrap_err().code()
+        };
+        let nowhere = "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        assert_eq!(code(vec![Some(nowhere)], 10), crate::Code::Internal);
+        assert_eq!(code(vec![Some(ok)], 1), crate::Code::Internal);
+        let short = "HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\nhi";
+        assert_eq!(code(vec![Some(short)], 100), crate::Code::Unavailable);
+        for (answer, expected) in [
+            (
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                crate::Code::NotFound,
+            ),
+            (
+                "HTTP/1.1 429 Too Many\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                crate::Code::Unavailable,
+            ),
+            (
+                "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                crate::Code::Unavailable,
+            ),
+            (
+                "HTTP/1.1 418 Teapot\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                crate::Code::Internal,
+            ),
+        ] {
+            assert_eq!(code(vec![Some(answer)], 10), expected, "{answer}");
+        }
+        let again = "HTTP/1.1 302 Found\r\nLocation: /x\r\nContent-Length: 0\r\n\
+                     Connection: close\r\n\r\n";
+        let error = fetch_from(vec![Some(again); MAX_REDIRECTS + 1], 10).unwrap_err();
+        assert!(
+            error.to_string().contains("redirected more than"),
+            "{error}"
+        );
+        assert_eq!(code(vec![None], 10), crate::Code::Timeout);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let allowed = Allowed::AlsoOrigin(origin.clone());
+        let error = fetch(&format!("{origin}/x"), &allowed, 10, Duration::from_secs(1));
+        assert_eq!(error.unwrap_err().code(), crate::Code::Unavailable);
+    }
 }

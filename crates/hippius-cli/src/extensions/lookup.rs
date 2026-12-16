@@ -151,10 +151,10 @@ fn checked(
     }
     let euid = rustix::process::geteuid().as_raw();
     let dir = program.parent().map(Path::to_path_buf).unwrap_or_default();
-    let home = match super::install_dir(extension) {
-        Some(home) => canonical_if_present(&home)?,
-        None => None,
-    };
+    let home = super::install_dir(extension)
+        .map(|home| canonical_if_present(&home))
+        .transpose()?
+        .flatten();
     if let Some(home) = home.filter(|home| program.starts_with(home)) {
         let stat = fs::metadata(&home)
             .ok()

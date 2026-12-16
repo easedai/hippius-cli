@@ -123,16 +123,26 @@ fn glibc_version() -> Option<(u64, u64)> {
     let getconf = ["/usr/bin/getconf", "/bin/getconf"]
         .into_iter()
         .find(|path| Path::new(path).exists())?;
-    let bytes = probe::capture(
-        Path::new(getconf),
-        &["GNU_LIBC_VERSION"],
-        Duration::from_secs(5),
-        256,
-    )?;
-    let text = String::from_utf8(bytes).ok()?;
+    let timeout = Duration::from_secs(5);
+    probe::capture(Path::new(getconf), &["GNU_LIBC_VERSION"], timeout, 256)
+        .and_then(|bytes| glibc_of(&bytes))
+}
+
+/// The glibc version in `getconf GNU_LIBC_VERSION`'s output, such as `glibc 2.35`.
+fn glibc_of(bytes: &[u8]) -> Option<(u64, u64)> {
+    let text = std::str::from_utf8(bytes).ok()?;
     let version = text.trim().strip_prefix("glibc ")?;
     let mut parts = version.split('.');
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// Refuses a Linux `target` whose glibc, `found` when it could be read, is older than the
+/// release needs.
+fn check_glibc(extension: &Extension, target: &str, found: Option<(u64, u64)>) -> Result<()> {
+    match found.filter(|found| target.ends_with("-linux-gnu") && *found < MIN_GLIBC) {
+        Some((major, minor)) => Err(unsupported(extension, &format!("glibc `{major}.{minor}`"))),
+        None => Ok(()),
+    }
 }
 
 /// The refusal of a machine the extension has no release for (`usage`, exit 2): `what` names
@@ -217,14 +227,7 @@ pub(crate) fn run(
             ]),
         )));
     }
-    if target.ends_with("-linux-gnu")
-        && let Some(found) = glibc_version().filter(|found| *found < MIN_GLIBC)
-    {
-        return Err(unsupported(
-            extension,
-            &format!("glibc `{}.{}`", found.0, found.1),
-        ));
-    }
+    check_glibc(extension, target, glibc_version())?;
     let release = version.map_or_else(
         || "the latest release".to_owned(),
         |version| format!("the release `{version}`"),
@@ -488,7 +491,7 @@ fn verify_signature(
     if let Some(major) = cosign_major(&text).filter(|major| *major < 3) {
         return Err(Error::usage(
             format!(
-                "`cosign` {major}.x cannot read the release's Sigstore bundle, which needs \
+                "`cosign` `{major}.x` cannot read the release's Sigstore bundle, which needs \
                  `cosign` 3 or later; nothing was installed"
             ),
             "upgrade `cosign` to 3 or later",
@@ -575,13 +578,16 @@ fn private_dir(dir: &Path, name: &str) -> Result<PathBuf> {
 
 /// Removes what is at `path`, a directory with its contents, a file, or a link, if anything.
 fn remove_any(path: &Path) -> Result<()> {
-    let removed = match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => Err(error),
-        Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
+    let directory = fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir());
+    let removed = if directory {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
     };
-    removed.map_err(|error| unwritable(path, &error))
+    match removed {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(unwritable(path, &error)),
+        _ => Ok(()),
+    }
 }
 
 /// Writes `bytes` to the new file `path` with `mode`.
@@ -701,23 +707,20 @@ fn point(dir: &Path, version: &Path) -> Result<()> {
     std::os::unix::fs::symlink(version, &temporary)
         .map_err(|error| unwritable(&temporary, &error))?;
     let current = dir.join("current");
-    fs::rename(&temporary, &current).map_err(|error| {
-        drop(fs::remove_file(&temporary));
-        unwritable(&current, &error)
-    })
+    // A link left behind by a failed rename goes with the next install's prune.
+    fs::rename(&temporary, &current).map_err(|error| unwritable(&current, &error))
 }
 
 /// Removes the releases in `dir` but `version` and `previous`, the one that ran before it, and
 /// what a failed install left behind. A failure to remove one is left for the next install.
 fn prune(dir: &Path, version: &str, previous: Option<&Path>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let leftover = name.starts_with('.') && name.contains(".partial")
-            || name.starts_with('.') && name.contains(".replaced-");
+        let leftover = name.starts_with('.')
+            && [".partial", ".replaced-", ".current-", ".verify-"]
+                .iter()
+                .any(|mark| name.contains(mark));
         let old_release = parse_version(name).is_some()
             && name != version
             && previous.is_none_or(|previous| previous != Path::new(name));
@@ -794,12 +797,6 @@ enum Refusal {
     Write(Error),
 }
 
-impl From<Error> for Refusal {
-    fn from(error: Error) -> Self {
-        Self::Write(error)
-    }
-}
-
 /// What a member was, once unpacked.
 #[derive(Debug)]
 enum Unpacked {
@@ -865,8 +862,9 @@ impl Member<'_> {
             directory(&path)?;
             return Ok(Unpacked::Other);
         }
-        if let Some(parent) = path.parent() {
-            directory(parent)?;
+        directory(path.parent().unwrap_or(into))?;
+        if fs::symlink_metadata(&path).is_ok() {
+            return Err(refused(format!("has the member `{shown}` twice")));
         }
         if kind.is_symlink() {
             let target = entry
@@ -881,13 +879,8 @@ impl Member<'_> {
                     target.display()
                 )));
             }
-            std::os::unix::fs::symlink(&target, &path).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    refused(format!("has the member `{shown}` twice"))
-                } else {
-                    Refusal::Write(unwritable(&path, &error))
-                }
-            })?;
+            std::os::unix::fs::symlink(&target, &path)
+                .map_err(|error| Refusal::Write(unwritable(&path, &error)))?;
             return Ok(Unpacked::Link(relative));
         }
         if !kind.is_file() {
@@ -903,10 +896,7 @@ impl Member<'_> {
             .take(size)
             .read_to_end(&mut contents)
             .map_err(|error| refused(format!("cannot be read: {error}")))?;
-        if path.exists() {
-            return Err(refused(format!("has the member `{shown}` twice")));
-        }
-        write_new(&path, &contents, mode)?;
+        write_new(&path, &contents, mode).map_err(Refusal::Write)?;
         Ok(if relative.as_os_str() == binary {
             Unpacked::Program(mode & 0o100 != 0)
         } else {
@@ -927,8 +917,8 @@ fn member_path(path: &Path, top: &str) -> Option<PathBuf> {
     let mut below = PathBuf::new();
     for component in components {
         match component {
+            // `components` drops a `.` past the first component.
             Component::Normal(name) => below.push(name),
-            Component::CurDir => {}
             _ => return None,
         }
     }
@@ -959,17 +949,13 @@ fn link_stays_inside(link: &Path, target: &Path) -> bool {
 ///
 /// `extension_incompatible`.
 pub(crate) fn check_installed(extension: &Extension, program: &Path) -> Result<()> {
-    let Some(path) = program.parent().map(|dir| dir.join(MANIFEST)) else {
-        return Ok(());
-    };
-    let Ok(file) = fs::File::open(&path) else {
-        return Ok(());
-    };
     let mut bytes = Vec::new();
-    if file.take(MAX_SMALL).read_to_end(&mut bytes).is_err() {
-        return Ok(());
-    }
-    let Ok(manifest) = Manifest::parse(extension, &bytes) else {
+    let read = fs::File::open(program.with_file_name(MANIFEST))
+        .and_then(|file| file.take(MAX_SMALL).read_to_end(&mut bytes));
+    let Some(manifest) = read
+        .ok()
+        .and_then(|_| Manifest::parse(extension, &bytes).ok())
+    else {
         return Ok(());
     };
     match super::incompatibility(
@@ -1042,6 +1028,8 @@ mod tests {
             target_of("linux", "riscv64", true),
             Err("`linux` `riscv64`".to_owned())
         );
+        assert_eq!(glibc_loader("aarch64"), "/lib/ld-linux-aarch64.so.1");
+        assert_eq!(glibc_loader("x86_64"), "/lib64/ld-linux-x86-64.so.2");
         let error = unsupported(&super::super::EXTENSIONS[0], "windows x86_64");
         assert_eq!(error.code(), hippius::Code::Usage);
         assert!(
@@ -1087,6 +1075,7 @@ mod tests {
             "Python.framework/Versions/3.13/Python"
         ));
         assert!(inside("_internal/a/b", "../c"));
+        assert!(inside("_internal/a", "./b"));
         assert!(inside("_internal/a", "../hippius-drive"));
         assert!(!inside("_internal/a", "../../x"));
         assert!(!inside("_internal/a", "/etc/passwd"));
@@ -1144,6 +1133,143 @@ mod tests {
             b"not json",
         ] {
             assert!(Manifest::parse(drive, bad).is_err());
+        }
+    }
+
+    /// `getconf GNU_LIBC_VERSION` reads as two numbers, and a Linux glibc older than the
+    /// release needs is refused; macOS, an unread version, and a new enough one are not.
+    #[test]
+    fn an_old_glibc_is_refused() {
+        assert_eq!(glibc_of(b"glibc 2.39\n"), Some((2, 39)));
+        assert_eq!(glibc_of(b"musl 1.2"), None);
+        assert_eq!(glibc_of(&[0xff]), None);
+        let drive = &super::super::EXTENSIONS[0];
+        let linux = "x86_64-unknown-linux-gnu";
+        let error = check_glibc(drive, linux, Some((2, 31))).unwrap_err();
+        assert_eq!(error.code(), hippius::Code::Usage);
+        assert!(
+            error.message().contains("(glibc `2.31`)"),
+            "{}",
+            error.message()
+        );
+        assert!(check_glibc(drive, linux, Some((2, 35))).is_ok());
+        assert!(check_glibc(drive, linux, None).is_ok());
+        assert!(check_glibc(drive, "aarch64-apple-darwin", Some((0, 0))).is_ok());
+    }
+
+    /// A new empty directory for a test, removed when it is dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("hippius-install-{name}-{}", std::process::id()));
+            drop(fs::remove_dir_all(&path));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    /// A gzip-compressed tarball of `members`: a name, and the bytes of a file, `None` for a
+    /// directory, or a link target after `->`.
+    fn tarball(members: &[(&str, Option<&[u8]>)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        for (name, bytes) in members {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o755);
+            match (bytes, name.split_once(" -> ")) {
+                (None, Some((name, target))) => {
+                    header.set_entry_type(tar::EntryType::Symlink);
+                    header.set_size(0);
+                    builder.append_link(&mut header, name, target).unwrap();
+                }
+                (None, None) => {
+                    header.set_entry_type(tar::EntryType::Directory);
+                    header.set_size(0);
+                    builder.append_data(&mut header, name, &[][..]).unwrap();
+                }
+                (Some(bytes), _) => {
+                    header.set_entry_type(tar::EntryType::Regular);
+                    header.set_size(bytes.len() as u64);
+                    builder.append_data(&mut header, name, *bytes).unwrap();
+                }
+            }
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// What `unpack` makes of `members` in a new directory.
+    fn unpacked(members: &[(&str, Option<&[u8]>)]) -> Result<()> {
+        let scratch = Scratch::new("unpack");
+        unpack(
+            &tarball(members),
+            "t",
+            "hippius-drive",
+            &scratch.0.join("into"),
+        )
+    }
+
+    /// A member that comes twice or sits under a link is refused, as is a file where a
+    /// directory must go (a write that fails) and more members than the cap.
+    #[test]
+    fn an_unpack_refuses_what_an_install_may_not_hold() {
+        let message = |result: Result<()>| result.unwrap_err().message().to_owned();
+        let program: (&str, Option<&[u8]>) = ("t/hippius-drive", Some(b"#!/bin/sh\n"));
+        assert!(unpacked(&[program]).is_ok());
+        let license: (&str, Option<&[u8]>) = ("t/LICENSE", Some(b"MIT"));
+        let error = message(unpacked(&[program, license, license]));
+        assert!(error.contains("`t/LICENSE` twice"), "{error}");
+        let error = message(unpacked(&[
+            program,
+            ("t/_internal/l -> .", None),
+            ("t/_internal/l/x", Some(b"x")),
+        ]));
+        assert!(error.contains("`t/_internal/l/x` under a link"), "{error}");
+        let error = unpacked(&[
+            program,
+            ("t/_internal", Some(b"x")),
+            ("t/_internal/x", Some(b"x")),
+        ])
+        .unwrap_err();
+        assert_eq!(error.code(), hippius::Code::Usage);
+        assert!(
+            error.message().starts_with("hippius cannot write `"),
+            "{}",
+            error.message()
+        );
+        let many: Vec<(&str, Option<&[u8]>)> = std::iter::once(program)
+            .chain(std::iter::repeat_n(("t/_internal/", None), MAX_MEMBERS))
+            .collect();
+        let error = message(unpacked(&many));
+        assert!(
+            error.contains(&format!("more than {MAX_MEMBERS} members")),
+            "{error}"
+        );
+    }
+
+    /// `remove_any` removes a directory, a file, or a link, and nothing is no error.
+    #[test]
+    fn remove_any_removes_what_is_there() {
+        let scratch = Scratch::new("remove");
+        let dir = scratch.0.join("d");
+        fs::create_dir_all(dir.join("e")).unwrap();
+        fs::write(scratch.0.join("f"), b"x").unwrap();
+        std::os::unix::fs::symlink(&dir, scratch.0.join("l")).unwrap();
+        for name in ["l", "d", "f", "none"] {
+            remove_any(&scratch.0.join(name)).unwrap();
+            assert!(
+                fs::symlink_metadata(scratch.0.join(name)).is_err(),
+                "{name}"
+            );
         }
     }
 }

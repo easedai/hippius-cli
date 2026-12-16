@@ -25,15 +25,20 @@ fn target() -> &'static str {
 }
 
 /// The program in a release of `version`: it answers `__hippius metadata` as the extension
-/// does, and `__hippius schema` with one command, and fails anything else.
+/// does, `__hippius schema` with one command, and anything else with an empty JSON object.
 fn program(version: &str) -> String {
+    program_of(version, 1)
+}
+
+/// [`program`], speaking `contract` in its metadata.
+fn program_of(version: &str, contract: u64) -> String {
     format!(
         "#!/bin/sh\nif [ \"$1\" = __hippius ] && [ \"$2\" = metadata ]; then\n  printf '%s\\n' \
-         '{{\"contract\":1,\"name\":\"drive\",\"version\":\"{version}\",\"min_host\":\"0.1.0\",\
+         '{{\"contract\":{contract},\"name\":\"drive\",\"version\":\"{version}\",\"min_host\":\"0.1.0\",\
          \"groups\":[\"files\",\"key\"],\"about\":\"x\"}}'\n  exit 0\nfi\n\
          if [ \"$1\" = __hippius ]; then\n  printf '%s\\n' \
          '{{\"commands\":[{{\"path\":[\"files\",\"list\"],\"effect\":\"read\"}}]}}'\n  \
-         exit 0\nfi\nexit 3\n"
+         exit 0\nfi\nprintf '%s\\n' '{{}}'\n"
     )
 }
 
@@ -113,13 +118,13 @@ fn top(version: &str) -> String {
 }
 
 /// The members of a good release of `version`, with a link inside it as a macOS build has.
-fn good_members(version: &str) -> Vec<(String, Option<Vec<u8>>, Option<String>)> {
+fn good_members(version: &str, program: &str) -> Vec<(String, Option<Vec<u8>>, Option<String>)> {
     let top = top(version);
     vec![
         (format!("{top}/"), None, None),
         (
             format!("{top}/hippius-drive"),
-            Some(program(version).into_bytes()),
+            Some(program.as_bytes().to_vec()),
             None,
         ),
         (format!("{top}/_internal/"), None, None),
@@ -139,7 +144,12 @@ fn good_members(version: &str) -> Vec<(String, Option<Vec<u8>>, Option<String>)>
 
 /// The tarball of a good release of `version`.
 fn good_tarball(version: &str) -> Vec<u8> {
-    let members = good_members(version);
+    tarball_of(version, &program(version))
+}
+
+/// The tarball of a release of `version` whose program is the script `program`.
+fn tarball_of(version: &str, program: &str) -> Vec<u8> {
+    let members = good_members(version, program);
     let members: Vec<Member<'_>> = members
         .iter()
         .map(|(name, bytes, link)| match (bytes, link) {
@@ -255,7 +265,7 @@ impl Tools {
         let record = home.path().join("cosign-args");
         if cosign {
             let script = format!(
-                "#!/bin/sh\nif [ \"$1\" = version ]; then echo 'GitVersion:    v3.0.2'; exit 0; fi\n\
+                "#!/bin/sh\nif [ \"$1\" = version ]; then echo \"GitVersion:    ${{FAKE_COSIGN_VERSION:-v3.0.2}}\"; exit 0; fi\n\
                  printf '%s\\n' \"$@\" > '{}'\nexit \"${{FAKE_COSIGN_EXIT:-0}}\"\n",
                 record.display()
             );
@@ -279,6 +289,7 @@ fn installing(home: &Home, server: &Server, tools: &Tools) -> Hippius {
         .env("PATH", &tools.path())
         .env_remove("HIPPIUS_INSTALL_REQUIRE_COSIGN")
         .env_remove("FAKE_COSIGN_EXIT")
+        .env_remove("FAKE_COSIGN_VERSION")
 }
 
 fn drive_dir(home: &Home) -> PathBuf {
@@ -646,4 +657,174 @@ fn a_rerun_upgrades_and_keeps_the_release_before() {
         .ok();
     assert_eq!(dry["installed"], "0.6.0");
     assert_eq!(dry["version"], Value::Null);
+}
+
+/// The install directory is made private when it is open to others, and a release installed
+/// again replaces itself; the installed extension then runs, its kept manifest checked first.
+#[test]
+fn a_reinstall_replaces_the_release_and_it_runs() {
+    let home = Home::new();
+    let tools = Tools::new(&home, false);
+    let server = Release::good("0.4.0").serve();
+    fs::create_dir_all(drive_dir(&home)).expect("lay out the install");
+    fs::set_permissions(drive_dir(&home), fs::Permissions::from_mode(0o755))
+        .expect("lay out the install");
+    for _ in 0..2 {
+        let run = installing(&home, &server, &tools).run(&[
+            "drive",
+            "install",
+            "--version",
+            "0.4.0",
+            "--yes",
+        ]);
+        assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    }
+    let mode = fs::metadata(drive_dir(&home))
+        .expect("installed")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert_eq!(names(&home), ["0.4.0", "current"]);
+    let doc = installing(&home, &server, &tools)
+        .run(&["drive", "files", "list"])
+        .ok();
+    assert_eq!(doc, json!({}));
+}
+
+/// A release whose manifest is of another version than the one asked for, an install
+/// directory that is a link, and a `current` that is not a link install nothing; nor does a
+/// `cosign` older than 3 or an unset `HOME`.
+#[test]
+fn an_install_refuses_a_place_or_a_release_it_cannot_trust() {
+    let home = Home::new();
+    let tools = Tools::new(&home, false);
+    let other = Release::new("0.4.0", &manifest("0.5.0", 1), good_tarball("0.5.0"));
+    let error = installing(&home, &other.serve(), &tools)
+        .run(&["drive", "install", "--version", "0.4.0", "--yes"])
+        .fails(1, "internal");
+    assert_eq!(
+        error["message"],
+        "the release `v0.4.0` holds the manifest of `0.5.0`"
+    );
+    let server = Release::good("0.4.0").serve();
+    let elsewhere = home.path().join("elsewhere");
+    fs::create_dir_all(&elsewhere).expect("lay out the install");
+    fs::create_dir_all(home.path().join(".hippius/extensions")).expect("lay out the install");
+    std::os::unix::fs::symlink(&elsewhere, drive_dir(&home)).expect("lay out the install");
+    let error = installing(&home, &server, &tools)
+        .run(&["drive", "install", "--yes"])
+        .fails(2, "usage");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("a message")
+            .ends_with("is not a directory of this user's, so hippius does not install into it"),
+        "{error}"
+    );
+    fs::remove_file(drive_dir(&home)).expect("lay out the install");
+    fs::create_dir_all(drive_dir(&home).join("current")).expect("lay out the install");
+    let error = installing(&home, &server, &tools)
+        .run(&["drive", "install", "--yes"])
+        .fails(2, "usage");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("a message")
+            .ends_with("is not a link, so hippius does not replace it"),
+        "{error}"
+    );
+    let old = Home::new();
+    let cosign = Tools::new(&old, true);
+    let error = installing(&old, &server, &cosign)
+        .env("FAKE_COSIGN_VERSION", "v2.4.1")
+        .run(&["drive", "install", "--yes"])
+        .fails(2, "usage");
+    assert_eq!(
+        error["message"],
+        "`cosign` `2.x` cannot read the release's Sigstore bundle, which needs `cosign` 3 or \
+         later; nothing was installed"
+    );
+    assert_eq!(current(&old), None);
+    let error = installing(&old, &server, &cosign)
+        .env_remove("HOME")
+        .run(&["drive", "install", "--yes"])
+        .fails(2, "usage");
+    assert_eq!(
+        error["message"],
+        "`HOME` is not set, so the extension has no install directory"
+    );
+}
+
+/// A release whose program does not answer, or answers with another contract, is taken out
+/// again: `current` goes back to the release before it, or away when there was none.
+#[test]
+fn a_program_that_does_not_answer_is_rolled_back() {
+    let home = Home::new();
+    let tools = Tools::new(&home, false);
+    let broken = |version: &str| {
+        Release::new(
+            version,
+            &manifest(version, 1),
+            tarball_of(version, "#!/bin/sh\nexit 3\n"),
+        )
+    };
+    let error = installing(&home, &broken("0.4.0").serve(), &tools)
+        .run(&["drive", "install", "--yes"])
+        .fails(1, "internal");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("a message")
+            .contains("does not answer as the drive extension"),
+        "{error}"
+    );
+    assert_eq!(current(&home), None);
+    assert_eq!(names(&home), [] as [String; 0]);
+    let run = installing(&home, &Release::good("0.4.0").serve(), &tools)
+        .run(&["drive", "install", "--yes"]);
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    installing(&home, &broken("0.5.0").serve(), &tools)
+        .run(&["drive", "install", "--yes"])
+        .fails(1, "internal");
+    assert_eq!(current(&home), Some(PathBuf::from("0.4.0")));
+    let speaks_two = Release::new(
+        "0.5.0",
+        &manifest("0.5.0", 1),
+        tarball_of("0.5.0", &program_of("0.5.0", 2)),
+    );
+    installing(&home, &speaks_two.serve(), &tools)
+        .run(&["drive", "install", "--yes"])
+        .fails(2, "extension_incompatible");
+    assert_eq!(current(&home), Some(PathBuf::from("0.4.0")));
+    assert_eq!(names(&home), ["0.4.0", "current"]);
+}
+
+/// A program beside `hippius` runs before the installed one, so the install says so.
+#[test]
+fn a_program_beside_hippius_is_named() {
+    let home = Home::new();
+    let tools = Tools::new(&home, false);
+    let bin = home.path().join("bin");
+    fs::create_dir(&bin).expect("lay out the install");
+    let hippius = bin.join("hippius");
+    if fs::hard_link(env!("CARGO_BIN_EXE_hippius"), &hippius).is_err() {
+        fs::copy(env!("CARGO_BIN_EXE_hippius"), &hippius).expect("lay out the install");
+    }
+    let beside = bin.join("hippius-drive");
+    fs::write(&beside, program("0.3.0")).expect("lay out the install");
+    fs::set_permissions(&beside, fs::Permissions::from_mode(0o755)).expect("lay out the install");
+    let server = Release::good("0.4.0").serve();
+    let error = Hippius::at(&hippius, &home)
+        .env("HIPPIUS_TEST_EXT_BASE_URL", server.url())
+        .env("PATH", &tools.path())
+        .env_remove("HIPPIUS_INSTALL_REQUIRE_COSIGN")
+        .run(&["drive", "install", "--yes"])
+        .fails(2, "usage");
+    assert!(
+        error["message"]
+            .as_str()
+            .expect("a message")
+            .contains("but hippius runs `"),
+        "{error}"
+    );
 }

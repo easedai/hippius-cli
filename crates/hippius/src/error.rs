@@ -1018,11 +1018,8 @@ mod tests {
                     let extension =
                         matches!(code, Code::ExtensionMissing | Code::ExtensionIncompatible);
                     assert!(extension, "{}", code.as_str());
-                    assert!(
-                        code.meaning().contains("`hippius drive install`"),
-                        "{}",
-                        code.as_str()
-                    );
+                    let install = code.meaning().contains("`hippius drive install`");
+                    assert!(install, "{}", code.as_str());
                 }
                 (_, flag) => assert_eq!(flag, None, "{}", code.as_str()),
             }
