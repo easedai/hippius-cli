@@ -386,6 +386,12 @@ fn create_with_connect(
     let owner_key = SandboxOwnerKey::load_or_create_for_launch(key_file, home_dir())?;
     let owner_pk_hex = owner_key.public_key_hex();
     let request = build_create_request(args, &owner_pk_hex, &action);
+    // From here a signal may end the run after the launch went out (#228), so it reports what
+    // may have been done instead of ending silently.
+    crate::interrupt::report_on_signal(
+        ctx.mode(),
+        launch_interrupted(args.idempotency_key.as_deref()),
+    );
     let response = map_result(ctx, ctx.send_confirmed(&client, &request, &confirmed))?;
     let launched = response.document()?;
     let launched_view: SandboxView = view_of(&launched);
@@ -397,6 +403,7 @@ fn create_with_connect(
     if args.no_wait {
         return Ok(Printed::Document(launched));
     }
+    crate::interrupt::report_on_signal(ctx.mode(), wait_interrupted(&launched));
     // The launch answer alone holds the one-time `netbird_setup` block; the polled documents
     // do not, so it is carried into whatever document the command prints, success or failure.
     let netbird_setup = launched.get("netbird_setup").cloned();
@@ -574,6 +581,69 @@ fn create_action(args: &SandboxCreate) -> String {
     action
 }
 
+/// The hint that names the command showing where the launched sandbox `id` stands.
+fn stands_hint(id: &str) -> String {
+    match crate::cli::as_argument(id, SandboxId::parse) {
+        Some(arg) => format!("run `hippius sandbox get {arg}` to see where the sandbox stands"),
+        None => format!("run `{SANDBOX_LIST_COMMAND}` to find the new sandbox"),
+    }
+}
+
+/// What a signal prints once the launch may have been sent and before its answer came: a
+/// sandbox may run, and be billed, with no id to show for it. `unavailable`, as a launch whose
+/// connection broke after it was sent is, and `partial`. The API answers a repeat of the same
+/// `--idempotency-key` with the first launch's answer rather than launching again, so with a key
+/// the hint names that repeat.
+fn launch_interrupted(idempotency_key: Option<&str>) -> Error {
+    let hint = match idempotency_key {
+        Some(key) => format!(
+            "run `{SANDBOX_LIST_COMMAND}` to see whether it was launched, or run the same \
+             `hippius sandbox create` with `--idempotency-key {}` again to get its answer \
+             without launching a second sandbox",
+            phrase::shell_word(key)
+        ),
+        None => format!(
+            "run `{SANDBOX_LIST_COMMAND}` to see whether it was launched before running the \
+             command again"
+        ),
+    };
+    Error::new(
+        Failure::Unavailable,
+        "the run was interrupted after the sandbox launch was sent and before its answer came, \
+         so a sandbox may have been launched and billed",
+    )
+    .with_side_effects(SideEffects::Partial)
+    .with_details(json!({ "idempotency_key": idempotency_key }))
+    .with_hint(hint)
+}
+
+/// What a signal prints once the launch was answered: the launch answer on stdout, so its id is
+/// not lost, and `partial_failure`, as a wait that ends before `ready` is.
+fn wait_interrupted(launched: &Value) -> Error {
+    let view: SandboxView = view_of(launched);
+    let (named, hint) = view.resolved_id().map_or_else(
+        || {
+            let list = format!("run `{SANDBOX_LIST_COMMAND}` to find the new sandbox");
+            ("a sandbox".to_owned(), list)
+        },
+        |id| {
+            (
+                format!("the sandbox {}", phrase::quote(id)),
+                stands_hint(id),
+            )
+        },
+    );
+    Error::new(
+        Failure::PartialFailure,
+        format!(
+            "the run was interrupted after it launched {named}, which runs and is billed until it \
+             expires or is deleted"
+        ),
+    )
+    .with_hint(hint)
+    .after_write(launched.clone())
+}
+
 pub(super) fn wait_for_ready(
     ctx: &Context<'_>,
     client: &Client,
@@ -591,10 +661,7 @@ pub(super) fn wait_for_ready(
         .after_write(launched));
     };
     let named = format!("the sandbox {}", phrase::quote(&id));
-    let hint = match crate::cli::as_argument(&id, SandboxId::parse) {
-        Some(arg) => format!("run `hippius sandbox get {arg}` to see where the sandbox stands"),
-        None => format!("run `{SANDBOX_LIST_COMMAND}` to find the new sandbox"),
-    };
+    let hint = stands_hint(&id);
     if matches!(sandbox_state(&launched), SandboxTurn::Waiting) {
         if let Err(rule) = SandboxId::parse(&id) {
             return Err(Error::internal(format!(
@@ -1453,6 +1520,51 @@ mod tests {
         let mut not_object = json!("ready");
         carry_netbird_setup(&mut not_object, Some(&block));
         assert_eq!(not_object, json!("ready"));
+    }
+
+    /// The failures a signal prints after the launch went out (#228): `partial`, never
+    /// retryable, and a hint that checks before launching again.
+    #[test]
+    fn an_interrupted_launch_reports_what_may_have_been_done() {
+        let sent = launch_interrupted(Some("idem-1"));
+        assert_eq!(sent.code(), Code::Unavailable);
+        assert!(matches!(sent.side_effects(), SideEffects::Partial));
+        assert!(!sent.is_retryable());
+        assert!(sent.stdout().is_none());
+        assert_eq!(sent.details(), Some(&json!({"idempotency_key": "idem-1"})));
+        let hint = sent.hint().unwrap();
+        assert!(
+            hint.starts_with("run `hippius sandbox list` to see whether"),
+            "{hint}"
+        );
+        assert!(hint.contains("`--idempotency-key idem-1`"), "{hint}");
+        let keyless = launch_interrupted(None);
+        assert_eq!(keyless.details(), Some(&json!({"idempotency_key": null})));
+        assert!(!keyless.hint().unwrap().contains("--idempotency-key"));
+
+        let launched = json!({"sandbox_id": "sbx_0123456789abcdef01234567", "status": "pending"});
+        let waiting = wait_interrupted(&launched);
+        assert_eq!(waiting.code(), Code::PartialFailure);
+        assert!(matches!(waiting.side_effects(), SideEffects::Partial));
+        assert_eq!(waiting.stdout(), Some(&launched));
+        assert!(waiting.message().contains("`sbx_0123456789abcdef01234567`"));
+        assert_eq!(
+            waiting.hint(),
+            Some(
+                "run `hippius sandbox get sbx_0123456789abcdef01234567` to see where the sandbox stands"
+            )
+        );
+        // An answer with no id still goes to stdout, and the hint lists the sandboxes.
+        let no_id = wait_interrupted(&json!({"status": "pending"}));
+        assert!(
+            no_id.message().contains("launched a sandbox,"),
+            "{}",
+            no_id.message()
+        );
+        assert_eq!(
+            no_id.hint(),
+            Some("run `hippius sandbox list` to find the new sandbox")
+        );
     }
 
     #[test]

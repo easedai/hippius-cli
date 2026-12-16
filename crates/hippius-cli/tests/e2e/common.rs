@@ -886,7 +886,36 @@ impl Hippius {
         self
     }
 
-    pub(crate) fn run(mut self, args: &[&str]) -> Run {
+    pub(crate) fn run(self, args: &[&str]) -> Run {
+        self.run_with(args, |_| {})
+    }
+
+    /// [`Hippius::run`], sending `signal` to `hippius` once `server` holds `sent` requests, as a
+    /// Ctrl-C (SIGINT) or a supervisor's SIGTERM ends a run while it waits on the API.
+    pub(crate) fn run_signalled(
+        self,
+        args: &[&str],
+        server: &Server,
+        sent: usize,
+        signal: rustix::process::Signal,
+    ) -> Run {
+        self.run_with(args, |child| {
+            let deadline = std::time::Instant::now() + watchdog::RUN_DEADLINE;
+            while server.requests().len() < sent {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "hippius sent {:?}, not {sent} requests",
+                    server.requests()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            rustix::process::kill_process(rustix::process::Pid::from_child(child), signal)
+                .expect("signal hippius");
+        })
+    }
+
+    /// [`Hippius::run`], calling `during` with the running `hippius` before waiting for it.
+    fn run_with(mut self, args: &[&str], during: impl FnOnce(&std::process::Child)) -> Run {
         // Resolved before the run, which may rewrite the config file.
         let expected = self.server.as_ref().map(|server| {
             let sent_before = snapshot(&server.requests).len();
@@ -899,6 +928,7 @@ impl Hippius {
             self.command.stdin(Stdio::piped());
         }
         let child = self.command.spawn().expect("spawn hippius");
+        during(&child);
         let run = Run(check_output(finish(child, self.stdin.take(), args)));
         if let Some((server, sent_before, expected)) = expected {
             for request in &snapshot(&server.requests)[sent_before..] {

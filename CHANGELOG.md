@@ -6,6 +6,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `hippius sandbox create` no longer exits silently when SIGINT (Ctrl-C) or SIGTERM ends it after its launch may have been sent, which left a billed sandbox with no id. Before the launch answer, it prints an `unavailable` error with `side_effects: partial`, `details.idempotency_key`, and a hint naming `hippius sandbox list` and, with `--idempotency-key`, a repeat with the same key that gets the first launch's answer; during the wait, it prints the launch answer on stdout and a `partial_failure` naming the sandbox. It still exits 130 or 143, as the default action would. An interrupt before the launch is sent, `--dry-run`, and every other command are unchanged. `TENETS.md` tenet 4 names this one signal handler. New dependency: `signal-hook` (no default features; `iterator`) ([#228](https://github.com/thenervelab/hippius-cli/issues/228)).
+
 ## [0.31.0] - 2026-12-16
 
 The drive extension is now `hippius-drive`, installed with `hippius drive install`; `hippius` enforces its `min_host` (`hippius-drive` 0.4.0 needs 0.31.0); the extension contract's environment variables are renamed to `HIPPIUS_EXT_*`; and the Homebrew drive formula is gone. The breaking changes touch only pre-release builds of the extension, since none was ever released.

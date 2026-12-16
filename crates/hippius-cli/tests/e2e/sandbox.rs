@@ -208,6 +208,112 @@ fn create_trial_daily_launch_cap_is_not_retryable() {
     assert!(!hint.contains("wait a minute"), "{hint}");
 }
 
+/// Ctrl-C while the launch waits for its answer (#228): the launch may have gone through, so
+/// the run says so on stderr, with the idempotency key that gets its answer without a second
+/// launch, and exits 130 as the default SIGINT action would; SIGTERM exits 143.
+#[test]
+fn create_interrupted_before_the_launch_answer_says_it_may_have_launched() {
+    let home = Home::new();
+    let srv = Server::start(vec![route_of(
+        &sandboxes::SANDBOX_CREATE,
+        [],
+        Reply::never(),
+    )]);
+    let args = [
+        "sandbox",
+        "create",
+        "--idempotency-key",
+        "idem-int-1",
+        "--yes",
+    ];
+    let run =
+        Hippius::against(&home, &srv).run_signalled(&args, &srv, 1, rustix::process::Signal::INT);
+    let err = run.fails(130, "unavailable");
+    assert_eq!(err["side_effects"], json!("partial"));
+    assert_eq!(err["retryable"], json!(false));
+    assert_eq!(err["http_status"], Value::Null);
+    assert_eq!(err["details"], json!({"idempotency_key": "idem-int-1"}));
+    let message = err["message"].as_str().unwrap();
+    assert!(
+        message.contains("a sandbox may have been launched"),
+        "{message}"
+    );
+    assert_eq!(
+        err["hint"],
+        json!(
+            "run `hippius sandbox list` to see whether it was launched, or run the same \
+             `hippius sandbox create` with `--idempotency-key idem-int-1` again to get its \
+             answer without launching a second sandbox"
+        )
+    );
+    assert_eq!(
+        srv.only_request().header("idempotency-key"),
+        Some("idem-int-1")
+    );
+
+    // Text mode, SIGTERM, and no key: the hint checks before launching again.
+    let srv = Server::start(vec![route_of(
+        &sandboxes::SANDBOX_CREATE,
+        [],
+        Reply::never(),
+    )]);
+    let args = ["--output", "text", "sandbox", "create", "--yes"];
+    let run =
+        Hippius::against(&home, &srv).run_signalled(&args, &srv, 1, rustix::process::Signal::TERM);
+    assert_eq!(run.code(), Some(143), "{}", run.stderr());
+    assert_eq!(run.stdout(), "");
+    assert_eq!(
+        run.stderr(),
+        "error: the run was interrupted after the sandbox launch was sent and before its answer \
+         came, so a sandbox may have been launched and billed\nhint: run `hippius sandbox list` \
+         to see whether it was launched before running the command again\n"
+    );
+}
+
+/// Ctrl-C during the wait for `ready` (#228): the launch answer goes to stdout, so the id is
+/// not lost, beside a `partial_failure` that names the sandbox, and the run exits 130.
+#[test]
+fn create_interrupted_while_waiting_prints_the_launched_sandbox() {
+    let home = Home::new();
+    let launched = sandbox_json(SBX, "pending", &"aa".repeat(32), false, "");
+    let srv = Server::start(vec![
+        route_of(&sandboxes::SANDBOX_CREATE, [], Reply::json(201, &launched)),
+        route_of(
+            &sandboxes::SANDBOX,
+            [&SBX],
+            Reply::json(
+                200,
+                &sandbox_json(SBX, "booting", &"aa".repeat(32), false, ""),
+            ),
+        ),
+    ]);
+    let args = ["sandbox", "create", "--wait", "--yes"];
+    let run =
+        Hippius::against(&home, &srv).run_signalled(&args, &srv, 2, rustix::process::Signal::INT);
+    assert_eq!(run.code(), Some(130), "{}", run.stderr());
+    assert_eq!(
+        run.json(),
+        serde_json::from_str::<Value>(&launched).unwrap()
+    );
+    let err: Value = serde_json::from_str(run.stderr()).expect("one JSON error object");
+    let err = &err["error"];
+    assert_eq!(err["code"], json!("partial_failure"));
+    assert_eq!(err["side_effects"], json!("partial"));
+    assert_eq!(
+        err["message"],
+        json!(format!(
+            "the run was interrupted after it launched the sandbox `{SBX}`, which runs and is \
+             billed until it expires or is deleted"
+        ))
+    );
+    assert_eq!(
+        err["hint"],
+        json!(format!(
+            "run `hippius sandbox get {SBX}` to see where the sandbox stands"
+        ))
+    );
+}
+
 #[test]
 fn create_auto_generates_owner_key_polls_until_ready_and_gates_setup_notes() {
     let home = Home::new();
