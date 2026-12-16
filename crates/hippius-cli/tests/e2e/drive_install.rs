@@ -669,6 +669,9 @@ fn a_reinstall_replaces_the_release_and_it_runs() {
     fs::create_dir_all(drive_dir(&home)).expect("lay out the install");
     fs::set_permissions(drive_dir(&home), fs::Permissions::from_mode(0o755))
         .expect("lay out the install");
+    // What a killed install left behind goes with the next one's prune.
+    fs::create_dir(drive_dir(&home).join(".0.3.0.partial-1")).expect("lay out the install");
+    fs::create_dir(drive_dir(&home).join(".notes")).expect("lay out the install");
     for _ in 0..2 {
         let run = installing(&home, &server, &tools).run(&[
             "drive",
@@ -684,7 +687,7 @@ fn a_reinstall_replaces_the_release_and_it_runs() {
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o700);
-    assert_eq!(names(&home), ["0.4.0", "current"]);
+    assert_eq!(names(&home), [".notes", "0.4.0", "current"]);
     let doc = installing(&home, &server, &tools)
         .run(&["drive", "files", "list"])
         .ok();

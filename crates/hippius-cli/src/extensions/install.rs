@@ -1209,11 +1209,8 @@ mod tests {
         let linux = "x86_64-unknown-linux-gnu";
         let error = check_glibc(drive, linux, Some((2, 31))).unwrap_err();
         assert_eq!(error.code(), hippius::Code::Usage);
-        assert!(
-            error.message().contains("(glibc `2.31`)"),
-            "{}",
-            error.message()
-        );
+        let message = error.message();
+        assert!(message.contains("(glibc `2.31`)"), "{message}");
         assert!(check_glibc(drive, linux, Some((2, 35))).is_ok());
         assert!(check_glibc(drive, linux, None).is_ok());
         assert!(check_glibc(drive, "aarch64-apple-darwin", Some((0, 0))).is_ok());
@@ -1321,11 +1318,8 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(error.code(), hippius::Code::Usage);
-        assert!(
-            error.message().starts_with("hippius cannot write `"),
-            "{}",
-            error.message()
-        );
+        let written = error.message();
+        assert!(written.starts_with("hippius cannot write `"), "{written}");
         let many: Vec<(&str, Option<&[u8]>)> = std::iter::once(program)
             .chain(std::iter::repeat_n(("t/_internal/", None), MAX_MEMBERS))
             .collect();
@@ -1357,11 +1351,8 @@ mod tests {
         let bytes = builder.into_inner().unwrap().finish().unwrap();
         let scratch = Scratch::new("pax");
         let error = unpack(&bytes, "t", "hippius-drive", &scratch.0.join("into")).unwrap_err();
-        assert!(
-            error.message().contains("unpacks to more than"),
-            "{}",
-            error.message()
-        );
+        let message = error.message();
+        assert!(message.contains("unpacks to more than"), "{message}");
     }
 
     /// `remove_any` removes a directory, a file, or a link, and nothing is no error.
@@ -1379,5 +1370,37 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    /// The manifest kept beside an installed program is checked before it runs: none, or one
+    /// that fits, lets it run; one that needs a newer `hippius` does not.
+    #[test]
+    fn the_kept_manifest_is_checked_before_a_run() {
+        let drive = &super::super::EXTENSIONS[0];
+        let scratch = Scratch::new("kept");
+        let program = scratch.0.join("hippius-drive");
+        assert!(check_installed(drive, &program).is_ok());
+        let manifest = scratch.0.join(MANIFEST);
+        fs::write(
+            &manifest,
+            r#"{"name":"drive","version":"0.4.0","contract":1,"min_host":"0.1.0"}"#,
+        )
+        .unwrap();
+        assert!(check_installed(drive, &program).is_ok());
+        fs::write(
+            &manifest,
+            r#"{"name":"drive","version":"0.4.0","contract":1,"min_host":"999.0.0"}"#,
+        )
+        .unwrap();
+        let error = check_installed(drive, &program).unwrap_err();
+        assert_eq!(error.code(), hippius::Code::ExtensionIncompatible);
+    }
+
+    /// Without the test variable, releases come from GitHub, and only its hosts are allowed.
+    #[test]
+    fn the_releases_are_on_github() {
+        let (base, allowed) = releases();
+        assert_eq!(base, RELEASES);
+        assert!(matches!(allowed, Allowed::GitHub));
     }
 }

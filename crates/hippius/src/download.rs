@@ -247,10 +247,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
-            for answer in answers {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    return;
-                };
+            for (answer, mut stream) in answers.into_iter().zip(listener.incoming().flatten()) {
                 let mut request = [0_u8; 4096];
                 drop(stream.read(&mut request));
                 match answer {
@@ -322,6 +319,11 @@ mod tests {
         drop(closed);
         let allowed = Allowed::AlsoOrigin(origin.clone());
         let error = fetch(&format!("{origin}/x"), &allowed, 10, Duration::from_secs(1));
+        assert_eq!(error.unwrap_err().code(), crate::Code::Unavailable);
+        // Over HTTPS, as to GitHub: the proxy settings are read, and nothing listens.
+        let https = origin.replacen("http:", "https:", 1);
+        let allowed = Allowed::AlsoOrigin(https.clone());
+        let error = fetch(&format!("{https}/x"), &allowed, 10, Duration::from_secs(1));
         assert_eq!(error.unwrap_err().code(), crate::Code::Unavailable);
     }
 }
