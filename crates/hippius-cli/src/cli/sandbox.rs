@@ -301,7 +301,7 @@ pub(crate) enum SandboxJobs {
     ///
     /// Inspects /tmp/.hippius-jobs/<job_id>/ inside the attested guest VM over end-to-end TLS 1.3
     /// mTLS and prints the job's metadata, pid, running/succeeded/failed/killed/lost status, exit_code,
-    /// and captured log sizes. A lost job is gone with no exit code recorded and no `jobs kill`.
+    /// and captured log sizes. A lost job is gone with no exit code recorded and no jobs kill.
     #[command(after_help = examples(&[
         "hippius sandbox jobs get sbx_0123456789abcdef01234567 job_0123456789abcdef01234567",
     ]))]
