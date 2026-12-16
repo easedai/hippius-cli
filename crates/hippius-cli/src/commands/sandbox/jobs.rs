@@ -139,6 +139,8 @@ for dir in "$root"/job_*; do
       [ -n "$cur_st" ] && [ "$cur_st" != "$want_st" ] && alive=0
     fi
   fi
+  # A runner that ended since the first read has written its exit code by now.
+  [ -z "$ec" ] && [ "$alive" = 0 ] && ec=$(field exit_code)
   killed=0
   [ -f "$dir/killed" ] && killed=1
   started=$(field started_at)
@@ -172,6 +174,8 @@ if [ -z "$ec" ] && [ "$pid" -gt 0 ] 2>/dev/null && group_alive; then
     [ -n "$cur_st" ] && [ "$cur_st" != "$want_st" ] && alive=0
   fi
 fi
+# A runner that ended since the first read has written its exit code by now.
+[ -z "$ec" ] && [ "$alive" = 0 ] && ec=$(cat "$dir/exit_code" 2>/dev/null || true)
 killed=0
 [ -f "$dir/killed" ] && killed=1
 started=$(cat "$dir/started_at" 2>/dev/null || true)
@@ -226,6 +230,8 @@ own=1
 killed=0
 [ -f "$dir/killed" ] && killed=1
 report() {
+  # A runner that ended since the first read has written its exit code by now.
+  [ -z "$ec" ] && ec=$(cat "$dir/exit_code" 2>/dev/null || true)
   printf '%s\t%s\t%s\t%s\n' "$pid" "$1" "$ec" "$killed"
   exit 0
 }
@@ -1045,7 +1051,7 @@ mod tests {
             let orphaned = launch("job_d", &["sleep", "300"]);
             let _orphan_guard = KillGroups(vec![orphaned.clone()]);
             // The runner forks the job's own process after `launch` returns; killing the runner
-            // before then leaves no process to orphan (and the job rightly reads `killed`).
+            // before then leaves no process to orphan (and the job rightly reads `lost`).
             assert!(
                 (0..400).any(|_| {
                     std::thread::sleep(std::time::Duration::from_millis(25));

@@ -291,7 +291,8 @@ pub(crate) enum SandboxJobs {
     ///
     /// Lists every job directory under /tmp/.hippius-jobs/ inside the attested guest VM over
     /// end-to-end TLS 1.3 mTLS, returning items (job_id, sandbox_id, pid, status, exit_code, cmd,
-    /// cwd, started_at, stdout_bytes, stderr_bytes) with next_page_token null.
+    /// cwd, started_at, stdout_bytes, stderr_bytes) with next_page_token null. status is running,
+    /// succeeded, failed, killed, or lost.
     #[command(after_help = examples(&[
         "hippius sandbox jobs list sbx_0123456789abcdef01234567",
     ]))]
