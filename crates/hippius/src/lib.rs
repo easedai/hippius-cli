@@ -24,6 +24,7 @@ mod client;
 mod config;
 mod digest;
 mod dns;
+pub mod download;
 mod encode;
 mod env_file;
 mod error;

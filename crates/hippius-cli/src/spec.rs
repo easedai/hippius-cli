@@ -23,7 +23,7 @@ use crate::cli::api::rules::{self, Voice};
 /// The verb shelf of tenet 2: every word a leaf may end in as a verb, in the order tenet 2
 /// lists them. A test holds every leaf to it.
 #[cfg(test)]
-const VERBS: [&str; 64] = [
+const VERBS: [&str; 65] = [
     "list",
     "get",
     "create",
@@ -88,6 +88,7 @@ const VERBS: [&str; 64] = [
     "ssh",
     "ssh-proxy",
     "convert-to-vm",
+    "install",
 ];
 
 /// The verbs tenet 2 lists after [`VERBS`]: the first-party extensions' words, on the shelf
@@ -1397,8 +1398,9 @@ mod tests {
         assert_eq!(presign["reveal_when"], Value::Null);
     }
 
-    /// Only `hippius api` and the three support writes, which refuse a text that holds a token,
-    /// have a refusal whatever the flags; `hippius api`'s guards are the flags of every
+    /// Only `hippius api`, the three support writes, which refuse a text that holds a token, and
+    /// `hippius drive install`, which refuses a machine with no release, have a refusal whatever
+    /// the flags; `hippius api`'s guards are the flags of every
     /// `RouteFlag`, each with the code it refuses with, and the schema prints them as
     /// `guards`, with no separate `route_flags`.
     #[test]
@@ -1411,7 +1413,7 @@ mod tests {
                 || path == ["support", "tickets", "messages", "attach"];
             assert_eq!(
                 row(&path).unwrap().refused_when.is_some(),
-                path == ["api"] || support_write,
+                path == ["api"] || support_write || path == ["drive", "install"],
                 "{path:?}"
             );
         }

@@ -191,7 +191,13 @@ fn help_lines(help: &str) -> Vec<HelpLine> {
             help: text.trim_start().to_owned(),
         });
     }
-    lines.retain(|line| !matches!(line.flag.as_deref(), Some("--help" | "--version")));
+    // clap's `--version` takes no value; `hippius drive install --version <X.Y.Z>` is a flag
+    // of the command's own.
+    lines.retain(|line| match line.flag.as_deref() {
+        Some("--help") => false,
+        Some("--version") => line.value_name.is_some(),
+        _ => true,
+    });
     lines
 }
 

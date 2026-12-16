@@ -21,6 +21,20 @@ pub(crate) enum Drive {
         "hippius drive subscription subscribe --plan solo --yes",
     ]))]
     Subscription(DriveSubscription),
+    /// Download, verify, and install the drive extension, which hippius drive files and hippius
+    /// drive key run; needs --yes
+    ///
+    /// Downloads the latest release (or --version) of the frozen hippius-drive build for this
+    /// machine from github.com/thenervelab/hippius-drive-sdk, checks it against the release's
+    /// SHA256SUMS (and that file's signature with cosign 3 or later when it is on PATH; set
+    /// HIPPIUS_INSTALL_REQUIRE_COSIGN=1 to require it), and installs it into
+    /// ~/.hippius/extensions/drive. Running it again upgrades. It sends nothing to the Hippius API
+    /// and changes nothing but that directory.
+    #[command(after_help = examples(&[
+        "hippius drive install --yes",
+        "hippius drive install --version 0.4.0 --yes",
+    ]))]
+    Install(DriveInstall),
     // The drive extension's groups (`crate::extensions`). Each takes whatever follows it, its
     // own --help included, since the grammar under it is the extension's; `hippius` refuses a call
     // with `extension_missing`. `hippius schema` lists them under `extensions`, not `commands`.
@@ -35,6 +49,13 @@ pub(crate) enum Drive {
         "hippius drive key status",
     ]))]
     Key(Mounted),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct DriveInstall {
+    /// The release to install, such as 0.4.0; the latest one when left out
+    #[arg(long, value_name = "X.Y.Z")]
+    pub(crate) version: Option<String>,
 }
 
 /// The words after a group an extension serves, which belong to the extension.

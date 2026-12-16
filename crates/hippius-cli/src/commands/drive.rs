@@ -1,4 +1,4 @@
-//! `hippius drive`: the Drive catalog and the Drive plan.
+//! `hippius drive`: the Drive catalog, the Drive plan, and the install of the drive extension.
 //!
 //! Drive is not part of a shared account, so every subscription route refuses a
 //! membership before anything is sent. The catalog is public: with a membership it is sent
@@ -28,6 +28,11 @@ pub(crate) fn run(ctx: &Context<'_>, command: &Drive) -> Result<Printed> {
             let client = ctx.authed_client(&context::config()?)?;
             subscription(ctx, &client, command)
         }
+        Drive::Install(args) => crate::extensions::install::run(
+            ctx,
+            &crate::extensions::EXTENSIONS[0],
+            args.version.as_deref(),
+        ),
         // The drive extension's groups: `run` starts the extension, or refuses, before a context
         // exists, so this is the refusal of a missing extension, and nothing is read.
         Drive::Files(_) => Err(mounted("files")),

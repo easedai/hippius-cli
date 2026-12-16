@@ -40,27 +40,24 @@ def leaf(path, effect, confirmation=False):
 
 def main():
     words = [w for w in sys.argv[1:] if not w.startswith("--")]
-    if words[:2] == ["__hipc", "metadata"]:
+    if words[:2] == ["__hippius", "metadata"]:
         print(json.dumps({"contract": 1, "name": "drive", "version": "0.3.0",
-                          "min_hipc": "0.21.0", "groups": ["files", "key"], "about": "Drive"}))
+                          "min_host": "0.21.0", "groups": ["files", "key"], "about": "Drive"}))
         return
-    if words[:2] == ["__hipc", "schema"]:
+    if words[:2] == ["__hippius", "schema"]:
         commands = [leaf(["files", "list"], "read"), leaf(["files", "delete"], "delete", True),
                     leaf(["key", "status"], "read"), leaf(["key", "import"], "write")]
         if BREAK == "verb":
             commands.append(leaf(["files", "destroy"], "delete", True))
         print(json.dumps({"commands": commands}))
         return
-    if os.environ.get("HIPC_CONTRACT", "1") != "1":
-        fail("extension_incompatible", "this hipc-drive speaks contract 1",
-             "ask the user to run `brew upgrade thenervelab/tap/hipc-drive`")
-    if os.environ.get("HIPC_HANDOFF") == "1" and BREAK == "host":
-        fail("usage", "no drive is enrolled", "run `hipc-drive key import` in a terminal")
-    if os.environ.get("HIPC_HANDOFF") == "1":
+    if os.environ.get("HIPPIUS_EXT_CONTRACT", "1") != "1":
+        fail("extension_incompatible", "this hippius-drive speaks contract 1",
+             "ask the user to run `hippius drive install`")
+    if os.environ.get("HIPPIUS_EXT_HANDOFF") == "1" and BREAK == "host":
+        fail("usage", "no drive is enrolled", "run `hippius-drive key import` in a terminal")
+    if os.environ.get("HIPPIUS_EXT_HANDOFF") == "1":
         server = os.environ.get("HIPPIUS_SERVER_URL")
-        config = os.path.expanduser("~/.config/hippius-drive/config.toml")
-        if os.path.exists(config) and not server:
-            server = open(config, encoding="utf-8").read().split('"')[1]
         if BREAK == "same":
             fail("usage", "the Drive URL names another host", "unset `HIPPIUS_SERVER_URL`",
                  details={"server": server or HOSTS[0]})
@@ -84,7 +81,7 @@ def main():
     if words == ["files", "list"]:
         print(json.dumps({"items": [], "next_page_token": None}))
         return
-    fail("usage", f"no command `{' '.join(words)}`", "run `hipc-drive --help`")
+    fail("usage", f"no command `{' '.join(words)}`", "run `hippius-drive --help`")
 
 
 main()

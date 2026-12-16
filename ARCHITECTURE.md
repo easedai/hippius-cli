@@ -34,7 +34,9 @@ crates/hippius-cli   the `hippius` binary: argv, the output mode, every byte of 
                      mounts, the `extensions` array of `hippius schema`, and the refusal of a
                      group whose extension is not installed. lookup.rs finds and checks the
                      program, dispatch.rs `exec`s it with the words, flags, and environment
-                     of contract v1, probe.rs reads its `__hipc` documents for the schema.
+                     of contract v1, probe.rs reads its `__hippius` documents for the schema,
+                     install.rs is `hippius drive install` (download, verify, unpack, swap
+                     `current`), over the library's `download.rs`
                      `extensions/conformance/` at the root is the kit an extension's CI
                      checks the extension with
   hidden.rs          a secret typed at the terminal, read without echo

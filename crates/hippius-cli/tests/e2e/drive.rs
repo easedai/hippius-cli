@@ -582,14 +582,14 @@ fn checkout_shows_a_card_checkout_and_refuses_a_membership() {
 
 /// A command under `hippius drive files` or `hippius drive key`, with any words after it, `--help`
 /// included, is refused with `extension_missing` and its install command, sends nothing, and
-/// runs no program, not even a `hipc-drive` on `PATH` (tenet 1).
+/// runs no program, not even a `hippius-drive` on `PATH` (tenet 1).
 #[test]
 fn an_extension_group_is_refused_and_runs_nothing() {
     let home = Home::new();
     let marker = home.path().join("ran");
     let bin = home.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    let fake = bin.join("hipc-drive");
+    let fake = bin.join("hippius-drive");
     std::fs::write(&fake, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
     let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
     std::fs::set_permissions(&fake, executable).unwrap();
@@ -599,6 +599,11 @@ fn an_extension_group_is_refused_and_runs_nothing() {
         std::env::var("PATH").unwrap_or_default()
     );
     let server = Server::start(vec![]);
+    // The machines the extension ships for, as the details say (tenet 1).
+    let supported = matches!(
+        (std::env::consts::OS, std::env::consts::ARCH),
+        ("linux", "x86_64" | "aarch64") | ("macos", "aarch64")
+    );
     for (args, group) in [
         (&["drive", "files"][..], "files"),
         (&["drive", "files", "list", "work", "--all"], "files"),
@@ -638,15 +643,16 @@ fn an_extension_group_is_refused_and_runs_nothing() {
                     "`hippius drive {group}` needs the drive extension, which is not installed"
                 ),
                 "request_id": null,
-                "hint": "ask the user to run `brew install thenervelab/tap/hipc-drive`",
+                "hint": "ask the user to run `hippius drive install`",
                 "retryable": false,
                 "side_effects": "none",
                 "http_status": null,
                 "retry_after_ms": null,
                 "details": {
                     "extension": "drive",
-                    "binary": "hipc-drive",
-                    "install": "brew install thenervelab/tap/hipc-drive",
+                    "binary": "hippius-drive",
+                    "install": "hippius drive install",
+                    "platform_supported": supported,
                 },
             }),
             "{args:?}"
@@ -684,7 +690,7 @@ fn an_extension_refusal_in_text_mode_is_an_error_and_a_hint() {
     assert_eq!(
         run.stderr(),
         "error: `hippius drive files` needs the drive extension, which is not installed\n\
-         hint: ask the user to run `brew install thenervelab/tap/hipc-drive`\n"
+         hint: ask the user to run `hippius drive install`\n"
     );
 }
 
@@ -709,7 +715,7 @@ fn the_help_names_the_extension_groups() {
         );
     }
     assert!(
-        words.contains("(drive extension: brew install thenervelab/tap/hipc-drive)"),
+        words.contains("(drive extension, installed with hippius drive install)"),
         "{words}"
     );
     let top = Hippius::new(&Home::new()).run(&["--help"]);

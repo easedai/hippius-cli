@@ -18,7 +18,7 @@ use crate::cli::{Cli, Global};
 use crate::context::{self, Context};
 use crate::output::{Mode, Terminal};
 
-/// The extension contract `hippius` speaks, which `HIPC_CONTRACT` names.
+/// The extension contract `hippius` speaks, which `HIPPIUS_EXT_CONTRACT` names.
 pub(crate) const CONTRACT: u64 = 1;
 
 /// The global flags of `hippius` that take no value. `--json` counts as `--output json`.
@@ -42,7 +42,8 @@ pub(crate) fn run(
 ) -> Error {
     let checked = command(program, args, terminal, extension, group).and_then(|command| {
         // Checked again right before it runs: reading the config took time.
-        super::lookup::recheck(program, extension.binary).map(|()| command)
+        super::lookup::recheck(program, extension)?;
+        super::install::check_installed(extension, program).map(|()| command)
     });
     match checked {
         Ok(mut command) => exec(&mut command, program),
@@ -187,7 +188,7 @@ pub(crate) fn child_args(
         .collect()
 }
 
-/// Whether `profile` is a name the extension takes in `HIPC_PROFILE` (contract v1, amendment
+/// Whether `profile` is a name the extension takes in `HIPPIUS_EXT_PROFILE` (contract v1, amendment
 /// H): a letter or digit, then up to 63 letters, digits, `_`, `.`, or `-`.
 pub(crate) fn is_extension_profile_name(profile: &str) -> bool {
     let mut chars = profile.chars();
@@ -305,15 +306,16 @@ fn handed_token(
     Ok(Some(slot))
 }
 
-/// [`super::scrubbed`], with the variables of the contract: `HIPC_HANDOFF`, `HIPC_CONTRACT`,
-/// `HIPC_VERSION`, and `HIPC_PROFILE`.
+/// [`super::scrubbed`], with the variables of the contract: `HIPPIUS_EXT_HANDOFF`,
+/// `HIPPIUS_EXT_CONTRACT`, `HIPPIUS_EXT_VERSION`, and `HIPPIUS_EXT_PROFILE`. The scrub removes
+/// every inherited `HIPPIUS_*` variable first, these names included, so only `hippius` sets them.
 fn scrubbed_with_contract(program: &Path, profile: &str) -> Command {
     let mut command = super::scrubbed(program);
     command
-        .env("HIPC_HANDOFF", "1")
-        .env("HIPC_CONTRACT", CONTRACT.to_string())
-        .env("HIPC_VERSION", env!("CARGO_PKG_VERSION"))
-        .env("HIPC_PROFILE", profile);
+        .env("HIPPIUS_EXT_HANDOFF", "1")
+        .env("HIPPIUS_EXT_CONTRACT", CONTRACT.to_string())
+        .env("HIPPIUS_EXT_VERSION", env!("CARGO_PKG_VERSION"))
+        .env("HIPPIUS_EXT_PROFILE", profile);
     command
 }
 

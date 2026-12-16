@@ -3,16 +3,16 @@
 
 Usage: python3 check.py BINARY [--contract PATH]
 
-BINARY is the extension program, such as ./dist/hipc-drive/hipc-drive. The script runs it
+BINARY is the extension program, such as ./dist/hippius-drive/hippius-drive. The script runs it
 about a dozen times, each with a clean environment, a temporary HOME, stdin closed, and a
 sentinel token in HIPPIUS_TOKEN, and checks what it prints and how it exits:
 
-- `__hipc metadata` and `__hipc schema`: their shape, and every leaf's last word on hippius's
+- `__hippius metadata` and `__hippius schema`: their shape, and every leaf's last word on hippius's
   verb shelf (or a noun leaf that only reads).
 - The JSON error object and exit code of each refusal the contract fixes: an unknown
   command, `files delete` without `--yes`, `key import` with no terminal and at a terminal
-  with `CI` or `AI_AGENT` set, `HIPC_CONTRACT=99`, and a handoff whose Drive URL, from the
-  environment or the config file, names another host: the refusal must name that host, and
+  with `CI` or `AI_AGENT` set, `HIPPIUS_EXT_CONTRACT=99`, and a handoff whose Drive URL, from the
+  environment (`HIPPIUS_SERVER_URL`), names another host: the refusal must name that host, and
   the same handoff without it must not be refused the same way.
 - Text mode's `error:` lines, exit codes 0, 1, and 2 only, and the token in no output,
   `--debug` included.
@@ -193,8 +193,8 @@ class Checker:
     # -- the checks ------------------------------------------------------------------------
 
     def check_metadata(self) -> None:
-        label = "__hipc metadata"
-        ran = self.run(label, ["__hipc", "metadata"], {"HIPPIUS_TOKEN": ""})
+        label = "__hippius metadata"
+        ran = self.run(label, ["__hippius", "metadata"], {"HIPPIUS_TOKEN": ""})
         if ran is None:
             return
         code, out, _ = ran
@@ -209,7 +209,7 @@ class Checker:
         for field in ("name", "about"):
             if not nonempty_str(doc.get(field)):
                 problems.append(f"{field} is not a non-empty string")
-        for field in ("version", "min_hipc"):
+        for field in ("version", "min_host"):
             if not (isinstance(doc.get(field), str) and SEMVER.match(doc[field])):
                 problems.append(f"{field} is not a version X.Y.Z")
         groups = doc.get("groups")
@@ -221,8 +221,8 @@ class Checker:
         self.ok(label)
 
     def check_schema(self) -> None:
-        label = "__hipc schema"
-        ran = self.run(label, ["__hipc", "schema"], {"HIPPIUS_TOKEN": ""})
+        label = "__hippius schema"
+        ran = self.run(label, ["__hippius", "schema"], {"HIPPIUS_TOKEN": ""})
         if ran is None:
             return
         code, out, _ = ran
@@ -381,23 +381,14 @@ class Checker:
 
     def handoff_env(self, **extra: str) -> dict[str, str]:
         env = {
-            "HIPC_HANDOFF": "1",
-            "HIPC_CONTRACT": "1",
-            "HIPC_VERSION": self.metadata.get("min_hipc", "0.21.0"),
-            "HIPC_PROFILE": "default",
+            "HIPPIUS_EXT_HANDOFF": "1",
+            "HIPPIUS_EXT_CONTRACT": "1",
+            "HIPPIUS_EXT_VERSION": self.metadata.get("min_host", "0.21.0"),
+            "HIPPIUS_EXT_PROFILE": "default",
             "HIPPIUS_TOKEN_ORIGIN": self.contract["token_origin"],
         }
         env.update(extra)
         return env
-
-    def write_config_elsewhere(self) -> None:
-        """The extension's own config file, `~/.config/hippius-drive/config.toml`, naming a
-        Drive host that is not one of the two a handoff may send to."""
-        folder = self.home / ".config" / "hippius-drive"
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = folder / "config.toml"
-        path.write_text(f'server_url = "{ELSEWHERE}"\n', encoding="utf-8")
-        path.chmod(0o600)
 
     def check_no_token(self) -> None:
         label = "no token in any output"
@@ -429,11 +420,11 @@ class Checker:
                 tty=True,
             )
         self.expect_error(
-            "HIPC_CONTRACT=99",
+            "HIPPIUS_EXT_CONTRACT=99",
             ["files", "list"],
             "extension_incompatible",
-            {"HIPC_CONTRACT": "99"},
-            hint_has="brew upgrade",
+            {"HIPPIUS_EXT_CONTRACT": "99"},
+            hint_has="hippius drive install",
         )
         refusal = self.expect_error(
             "handoff with HIPPIUS_SERVER_URL elsewhere, --debug",
@@ -443,14 +434,6 @@ class Checker:
             names=ELSEWHERE_HOST,
         )
         self.check_handoff_control(refusal)
-        self.write_config_elsewhere()
-        self.expect_error(
-            "handoff with the config file's server_url elsewhere",
-            ["files", "list"],
-            "usage",
-            self.handoff_env(),
-            names=ELSEWHERE_HOST,
-        )
         self.check_text_mode()
         self.check_no_token()
 

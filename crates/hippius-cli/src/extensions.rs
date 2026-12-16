@@ -2,20 +2,22 @@
 //! (`TENETS.md` tenet 1).
 //!
 //! An extension is a separate program that serves groups mounted under a core group, such as
-//! `hippius drive files`. Homebrew installs it; `hippius` never does. The parser holds each mounted
-//! group as a stub that takes any arguments. A call to one runs the extension's program when
-//! it is installed in one of the two places [`lookup`] reads, by replacing `hippius` with it
+//! `hippius drive files`. `hippius` installs it only when asked to, by its own install command
+//! (`hippius drive install`, [`install`]), confirmed. The parser holds each mounted group as a
+//! stub that takes any arguments. A call to one runs the extension's program when it is
+//! installed in one of the two places [`lookup`] reads, by replacing `hippius` with it
 //! ([`dispatch`]), and is refused with `extension_missing`, which names the install command,
 //! when it is not. The help, the completions, and `hippius schema`'s `extensions` array name each
 //! extension from [`EXTENSIONS`]; the schema adds an installed one's own commands ([`probe`]).
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{Value, json};
 
 mod dispatch;
+pub(crate) mod install;
 mod lookup;
 mod probe;
 
@@ -43,7 +45,7 @@ pub(crate) struct Extension {
 /// Every extension `hippius` names. A new one is a contract change (tenet 1).
 pub(crate) const EXTENSIONS: [Extension; 1] = [Extension {
     name: "drive",
-    binary: "hipc-drive",
+    binary: "hippius-drive",
     parent: &["drive"],
     groups: &[
         (
@@ -58,7 +60,7 @@ pub(crate) const EXTENSIONS: [Extension; 1] = [Extension {
         ),
     ],
     about: "Drive files, encrypted and signed on this machine, and the Drive keys",
-    install: "brew install thenervelab/tap/hipc-drive",
+    install: "hippius drive install",
     guide: "https://github.com/thenervelab/hippius-cli/blob/main/docs/agents/drive.md",
 }];
 
@@ -110,7 +112,9 @@ pub(crate) fn refusal<S: AsRef<str>>(path: &[S]) -> Option<hippius::Error> {
     Some(missing(extension, group))
 }
 
-/// `extension_missing` for `group` of `extension`, which names the install command.
+/// `extension_missing` for `group` of `extension`, which names the install command, and in
+/// its details whether this machine is one the extension has a release for
+/// (`platform_supported`), so an agent knows whether the install can work before it asks.
 fn missing(extension: &Extension, group: &str) -> hippius::Error {
     let command = ["hippius"]
         .iter()
@@ -119,12 +123,53 @@ fn missing(extension: &Extension, group: &str) -> hippius::Error {
         .copied()
         .collect::<Vec<_>>()
         .join(" ");
-    hippius::Error::extension_missing(
+    let error = hippius::Error::extension_missing(
         &command,
         extension.name,
         extension.binary,
         extension.install,
-    )
+    );
+    let mut details = error.details().cloned().unwrap_or_default();
+    details["platform_supported"] = install::target().is_ok().into();
+    error.with_details(details)
+}
+
+/// The directory `hippius drive install` installs `extension` into,
+/// `$HOME/.hippius/extensions/<name>`, or `None` when `HOME` is not set. Each release is a
+/// version directory in it, and the link `current` names the one that runs.
+pub(crate) fn install_dir(extension: &Extension) -> Option<PathBuf> {
+    crate::context::env_os("HOME").map(|home| {
+        PathBuf::from(home)
+            .join(".hippius")
+            .join("extensions")
+            .join(extension.name)
+    })
+}
+
+/// Why `extension`'s release `version`, which speaks `contract` and needs `min_host` (`X.Y.Z`),
+/// cannot run under this `hippius`, as the message of `extension_incompatible`; or `None`.
+pub(crate) fn incompatibility(
+    extension: &Extension,
+    version: &str,
+    contract: &Value,
+    min_host: &str,
+) -> Option<String> {
+    let host = env!("CARGO_PKG_VERSION");
+    let name = extension.name;
+    if *contract != CONTRACT {
+        return Some(format!(
+            "the {name} extension `{version}` speaks contract {contract}, and hippius `{host}` \
+             speaks contract {CONTRACT}"
+        ));
+    }
+    let needed = install::parse_version(min_host)?;
+    let ours = install::parse_version(host).expect("the package version is X.Y.Z");
+    (needed > ours).then(|| {
+        format!(
+            "the {name} extension `{version}` needs hippius `{min_host}` or later, and this is \
+             hippius `{host}`"
+        )
+    })
 }
 
 /// The short help of a mounted group, as `--help` lists it: what it does, then that it is an
@@ -145,7 +190,7 @@ pub(crate) fn group_about(parent: &[&str], group: &str) -> String {
     // Help is static, built before anything is looked up, so it says how to install the
     // extension without saying whether it is.
     format!(
-        "{about} ({} extension: {})",
+        "{about} ({} extension, installed with {})",
         extension.name, extension.install
     )
 }
@@ -160,7 +205,7 @@ pub(crate) fn run(
     extension: &Extension,
     group: &str,
 ) -> hippius::Error {
-    match lookup::find(extension.binary) {
+    match lookup::find(extension) {
         Ok(Some(program)) => dispatch::run(&program, args, terminal, extension, group),
         Ok(None) => missing(extension, group),
         Err(refused) => refused,
@@ -184,15 +229,16 @@ pub(crate) fn handed_a_token(
 /// whose words under an installed extension's group are judged like any other.
 pub(crate) fn refusal_when_missing<S: AsRef<str>>(path: &[S]) -> Option<hippius::Error> {
     let (extension, _) = mounted(path)?;
-    matches!(lookup::find(extension.binary), Ok(None))
+    matches!(lookup::find(extension), Ok(None))
         .then(|| refusal(path))
         .flatten()
 }
 
-/// A command for `program`, without any `HIPPIUS_*` or `HIPC_*` variable of this process:
-/// the extension gets only what `hippius` sets for it (contract v1, amendment 2), so a variable
-/// meant for `hippius`, or a password or server URL meant for the extension on its own, does not
-/// reach a run `hippius` started (tenet 8). The browser opener of `hippius auth login` runs so too.
+/// A command for `program`, without any `HIPPIUS_*` variable of this process (the contract's
+/// `HIPPIUS_EXT_*` among them), or `HIPC_*`, the prefix `hipc` used: the extension gets only
+/// what `hippius` sets for it (contract v1, amendment 2), so a variable meant for `hippius`, or
+/// a password or server URL meant for the extension on its own, does not reach a run `hippius`
+/// started (tenet 8). The browser opener of `hippius auth login` and `cosign` run so too.
 pub(crate) fn scrubbed(program: &Path) -> Command {
     let mut command = Command::new(program);
     for (name, _) in std::env::vars_os() {
@@ -226,6 +272,7 @@ pub(crate) fn schema<S: AsRef<str>>(prefix: &[S]) -> Value {
                 "groups": groups,
                 "about": extension.about,
                 "install": extension.install,
+                "platform_supported": install::target().is_ok(),
                 "guide": extension.guide,
                 "installed": false,
                 "path": null,
@@ -234,7 +281,7 @@ pub(crate) fn schema<S: AsRef<str>>(prefix: &[S]) -> Value {
                 "commands": null,
                 "problem": null,
             });
-            match lookup::find(extension.binary) {
+            match lookup::find(extension) {
                 Ok(None) => {}
                 // The lookup's refusal holds the path and the reason in its details.
                 Err(refused) => {
@@ -253,11 +300,11 @@ pub(crate) fn schema<S: AsRef<str>>(prefix: &[S]) -> Value {
                                 entry[key.as_str()] = value;
                             }
                         }
-                        Err(reason) => {
+                        Err(problem) => {
                             entry["problem"] = json!({
-                                "kind": "broken",
+                                "kind": problem.kind,
                                 "path": program.display().to_string(),
-                                "reason": reason,
+                                "reason": problem.reason,
                             });
                         }
                     }
@@ -301,6 +348,50 @@ mod tests {
         assert_eq!(found(&[]), None);
     }
 
+    /// The refusal's details name the install command and whether this machine is one the
+    /// extension has a release for, and its hint asks the user to run the install.
+    #[test]
+    fn the_refusal_details_name_the_install_command_and_the_platform() {
+        let error = refusal(&["drive", "files", "list"]).expect("a mounted group");
+        assert_eq!(
+            error.details(),
+            Some(&json!({
+                "extension": "drive",
+                "binary": "hippius-drive",
+                "install": "hippius drive install",
+                "platform_supported": install::target().is_ok(),
+            }))
+        );
+        assert_eq!(
+            error.hint(),
+            Some("ask the user to run `hippius drive install`")
+        );
+    }
+
+    /// An extension that speaks another contract, or needs a newer `hippius`, is incompatible;
+    /// one that needs this `hippius` or an older one is not.
+    #[test]
+    fn the_contract_and_min_host_decide_compatibility() {
+        let drive = &EXTENSIONS[0];
+        let host = env!("CARGO_PKG_VERSION");
+        assert_eq!(incompatibility(drive, "0.4.0", &json!(1), host), None);
+        assert_eq!(incompatibility(drive, "0.4.0", &json!(1), "0.0.1"), None);
+        assert_eq!(
+            incompatibility(drive, "0.4.0", &json!(1), "999.0.0"),
+            Some(format!(
+                "the drive extension `0.4.0` needs hippius `999.0.0` or later, and this is \
+                 hippius `{host}`"
+            ))
+        );
+        assert_eq!(
+            incompatibility(drive, "0.4.0", &json!(2), "0.0.1"),
+            Some(format!(
+                "the drive extension `0.4.0` speaks contract 2, and hippius `{host}` speaks \
+                 contract 1"
+            ))
+        );
+    }
+
     /// The refusal names the command, the extension, and its install command, and a core
     /// path has none.
     #[test]
@@ -323,7 +414,7 @@ mod tests {
     /// `--extension` takes a name on the list, and refuses another without repeating it.
     #[test]
     fn an_extension_is_named_from_the_list() {
-        assert_eq!(named("drive").map(|e| e.binary).ok(), Some("hipc-drive"));
+        assert_eq!(named("drive").map(|e| e.binary).ok(), Some("hippius-drive"));
         let error = named("hipc_pat_notanextension").unwrap_err();
         assert_eq!(error.code(), hippius::Code::Usage);
         assert!(!error.message().contains("hipc_pat_"));
@@ -338,11 +429,12 @@ mod tests {
             schema::<&str>(&[]),
             json!([{
                 "name": "drive",
-                "binary": "hipc-drive",
+                "binary": "hippius-drive",
                 "parent": ["drive"],
                 "groups": ["files", "key"],
                 "about": "Drive files, encrypted and signed on this machine, and the Drive keys",
-                "install": "brew install thenervelab/tap/hipc-drive",
+                "install": "hippius drive install",
+                "platform_supported": install::target().is_ok(),
                 "guide": "https://github.com/thenervelab/hippius-cli/blob/main/docs/agents/drive.md",
                 "installed": false,
                 "path": null,
@@ -370,7 +462,8 @@ mod tests {
         assert_eq!(at(&["compute", "vms"]), None);
     }
 
-    /// The child gets no `HIPPIUS_*` or `HIPC_*` variable of this process, and keeps the rest.
+    /// The child gets no `HIPPIUS_*` (`HIPPIUS_EXT_*` included) or `HIPC_*` variable of this
+    /// process, and keeps the rest.
     #[test]
     fn the_scrubbed_command_removes_hippius_and_hippius_variables() {
         let command = scrubbed(Path::new("/bin/true"));
@@ -462,8 +555,8 @@ mod tests {
         assert_eq!(
             group_about(&["drive"], "key"),
             "The Drive keys that decrypt and sign for the drives the user enrolled: list, status, \
-             import at a terminal, and delete (drive extension: brew install \
-             thenervelab/tap/hipc-drive)"
+             import at a terminal, and delete (drive extension, installed with hippius drive \
+             install)"
         );
     }
 }
