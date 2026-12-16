@@ -6,6 +6,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `@hippius/mcp` (`sdk/mcp`): the README gives `brew install thenervelab/tap/hippius` again, now that the tap publishes the `hippius` formula, and the launcher's install hint names it after `pip install -U hippius`.
+
 ## [0.31.0] - 2026-12-16
 
 The drive extension is now `hippius-drive`, installed with `hippius drive install`; `hippius` enforces its `min_host` (`hippius-drive` 0.4.0 needs 0.31.0); the extension contract's environment variables are renamed to `HIPPIUS_EXT_*`; and the Homebrew drive formula is gone. The breaking changes touch only pre-release builds of the extension, since none was ever released.

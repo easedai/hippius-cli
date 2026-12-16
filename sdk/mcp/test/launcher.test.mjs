@@ -106,7 +106,7 @@ test("bootstrapCli fails closed while no release or no digest is pinned", async 
       for (const env of [{}, skip, { HIPPIUS_MCP_CLI_VERSION: "v1.2.3" }]) {
         await assert.rejects(
           bootstrapCli({ env, homeDir, download, pinnedVersion: "1.2.3", pinnedShas }),
-          /refusing to download hippius v1\.2\.3: this launcher has no pinned SHA-256 digest.*pip install -U hippius/
+          /refusing to download hippius v1\.2\.3: this launcher has no pinned SHA-256 digest.*pip install -U hippius' or 'brew install thenervelab\/tap\/hippius/
         );
       }
     }
