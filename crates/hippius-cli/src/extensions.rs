@@ -162,14 +162,26 @@ pub(crate) fn incompatibility(
              speaks contract {CONTRACT}"
         ));
     }
-    let needed = install::parse_version(min_host)?;
-    let ours = install::parse_version(host).expect("the package version is X.Y.Z");
-    (needed > ours).then(|| {
+    needs_newer(min_host, host).then(|| {
         format!(
             "the {name} extension `{version}` needs hippius `{min_host}` or later, and this is \
              hippius `{host}`"
         )
     })
+}
+
+/// Whether `min_host` (`X.Y.Z`) is newer than `host`, this `hippius`'s version, compared by
+/// their `X.Y.Z` cores: a pre-release or build of `0.31.0` meets `min_host` `0.31.0`. A version
+/// that does not read as `X.Y.Z` asks for nothing.
+fn needs_newer(min_host: &str, host: &str) -> bool {
+    let core = host.split(['-', '+']).next().unwrap_or(host);
+    match (
+        install::parse_version(min_host),
+        install::parse_version(core),
+    ) {
+        (Some(needed), Some(ours)) => needed > ours,
+        _ => false,
+    }
 }
 
 /// The short help of a mounted group, as `--help` lists it: what it does, then that it is an
@@ -558,5 +570,17 @@ mod tests {
              import at a terminal, and delete (drive extension, installed with hippius drive \
              install)"
         );
+    }
+
+    /// `min_host` compares with the core of `hippius`'s version, so a pre-release build does
+    /// not panic or refuse the release it is a pre-release of.
+    #[test]
+    fn min_host_compares_version_cores() {
+        assert!(!needs_newer("0.31.0", "0.31.0-rc.1"));
+        assert!(!needs_newer("0.31.0", "0.31.0+build.7"));
+        assert!(needs_newer("0.32.0", "0.31.0-rc.1"));
+        assert!(!needs_newer("0.30.0", "0.31.0"));
+        assert!(!needs_newer("0.1.0", "dev"));
+        assert!(!needs_newer("x", "0.31.0"));
     }
 }

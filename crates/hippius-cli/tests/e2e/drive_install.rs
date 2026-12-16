@@ -828,3 +828,64 @@ fn a_program_beside_hippius_is_named() {
         "{error}"
     );
 }
+
+/// A release of the same version that fails once installed leaves the working copy and
+/// `current` as they were; the warning about the skipped signature comes before the probe.
+#[test]
+fn a_failed_reinstall_keeps_the_working_copy() {
+    let home = Home::new();
+    let tools = Tools::new(&home, false);
+    let run = installing(&home, &Release::good("0.4.0").serve(), &tools)
+        .run(&["drive", "install", "--yes"]);
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let broken = Release::new(
+        "0.4.0",
+        &manifest("0.4.0", 1),
+        tarball_of("0.4.0", "#!/bin/sh\nexit 3\n"),
+    );
+    let run = installing(&home, &broken.serve(), &tools).run(&[
+        "drive",
+        "install",
+        "--version",
+        "0.4.0",
+        "--yes",
+    ]);
+    assert_eq!(run.code(), Some(1), "{}", run.stderr());
+    assert!(
+        format!("{}{}", run.stdout(), run.stderr()).contains("`cosign` is not installed"),
+        "{}",
+        run.stderr()
+    );
+    assert_eq!(current(&home), Some(PathBuf::from("0.4.0")));
+    assert_eq!(names(&home), ["0.4.0", "current"]);
+    let doc = installing(&home, &broken.serve(), &tools)
+        .run(&["drive", "files", "list"])
+        .ok();
+    assert_eq!(doc, json!({}));
+}
+
+/// Two installs at once take turns on the install directory's lock: both finish, and the
+/// directory holds the one release.
+#[test]
+fn two_installs_at_once_take_turns() {
+    let home = Home::new();
+    let tools = Tools::new(&home, false);
+    let server = Release::good("0.4.0").serve();
+    let codes: Vec<Option<i32>> = std::thread::scope(|scope| {
+        let runs: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    installing(&home, &server, &tools)
+                        .run(&["drive", "install", "--yes"])
+                        .code()
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .map(|run| run.join().expect("an install"))
+            .collect()
+    });
+    assert_eq!(codes, [Some(0), Some(0)]);
+    assert_eq!(current(&home), Some(PathBuf::from("0.4.0")));
+    assert_eq!(names(&home), ["0.4.0", "current"]);
+}

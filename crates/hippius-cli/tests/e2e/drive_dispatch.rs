@@ -560,6 +560,26 @@ fn an_install_directory_open_to_others_or_a_link_out_of_it_is_refused() {
         "{error}"
     );
     assert!(outside.recorded().is_none());
+    // `current` linked to a version directory out of the install directory altogether.
+    let away = Install::installed();
+    let drive = drive_dir(away.home());
+    let elsewhere = away.home().path().join("away/0.4.0");
+    fs::create_dir_all(&elsewhere).unwrap();
+    link(fake(), &elsewhere.join("hippius-drive"));
+    fs::remove_file(drive.join("current")).unwrap();
+    symlink(&elsewhere, drive.join("current")).unwrap();
+    let error = away
+        .hippius(away.home())
+        .run(&["drive", "files", "list"])
+        .fails(2, "usage");
+    assert!(
+        error["details"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("it is not a version directory of "),
+        "{error}"
+    );
+    assert!(away.recorded().is_none());
 }
 
 /// A program installed with a manifest that speaks another contract, or needs a newer

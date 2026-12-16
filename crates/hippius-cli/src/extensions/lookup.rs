@@ -127,8 +127,8 @@ fn owner(path: &Path) -> Option<u32> {
 /// `program`, the canonical path of `place`, when it is named after `extension`'s program and
 /// it, its directory, the directory `place` itself is in, and the `_internal` directory a
 /// one-directory build loads its code from beside it (with that build's `base_library.zip`),
-/// are safe to run ([`unsafe_reason`]); and, when it is in the install directory
-/// ([`super::install_dir`]), it is in a version directory right under it, and that directory
+/// are safe to run ([`unsafe_reason`]); and, when it is in the install directory or `place` is
+/// there ([`super::install_dir`]), it is in a version directory right under it, and that directory
 /// is open to this user only ([`installed_reason`]).
 ///
 /// The name keeps a link beside `hippius` from pointing at another program that passes the
@@ -151,11 +151,16 @@ fn checked(
     }
     let euid = rustix::process::geteuid().as_raw();
     let dir = program.parent().map(Path::to_path_buf).unwrap_or_default();
-    let home = super::install_dir(extension)
-        .map(|home| canonical_if_present(&home))
+    let install_dir = super::install_dir(extension);
+    let home = install_dir
+        .as_deref()
+        .map(canonical_if_present)
         .transpose()?
         .flatten();
-    if let Some(home) = home.filter(|home| program.starts_with(home)) {
+    // The install directory's `current` must lead into it, to a version directory; any
+    // program that resolves into it is held to the same rule.
+    let from_home = install_dir.is_some_and(|install_dir| place.starts_with(install_dir));
+    if let Some(home) = home.filter(|home| from_home || program.starts_with(home)) {
         let stat = fs::metadata(&home)
             .ok()
             .map(|metadata| (metadata.uid(), metadata.mode()));

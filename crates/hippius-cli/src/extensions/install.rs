@@ -212,6 +212,7 @@ pub(crate) fn run(
             "set `HOME` to the user's home directory",
         )
     })?;
+    check_glibc(extension, target, glibc_version())?;
     let (base, _) = releases();
     let installed = installed_version(&dir);
     if ctx.dry_run() {
@@ -227,7 +228,6 @@ pub(crate) fn run(
             ]),
         )));
     }
-    check_glibc(extension, target, glibc_version())?;
     let release = version.map_or_else(
         || "the latest release".to_owned(),
         |version| format!("the release `{version}`"),
@@ -285,9 +285,17 @@ fn download_and_install(
     // From here on the release is named by its tag: a release published since the first
     // download would otherwise mix two releases.
     let tagged = Some(manifest.version.as_str());
+    let _lock = lock(dir)?;
     let signature = verify_signature(dir, &manifest.version, &sums_bytes, |asset| {
         fetch(tagged, asset, MAX_BUNDLE, SMALL_TIMEOUT)
     })?;
+    if signature == Signature::Skipped {
+        ctx.run_warning(
+            "`cosign` is not installed, so the signature of the release's `SHA256SUMS` was not \
+             checked, only its files against it over HTTPS; install `cosign` 3 or later, or set \
+             `HIPPIUS_INSTALL_REQUIRE_COSIGN=1` to require it",
+        );
+    }
     let tarball = tarball_name(extension, &manifest.version, target);
     let expected = sums.digest(&tarball)?;
     let tarball_bytes = fetch(tagged, &tarball, MAX_TARBALL, TARBALL_TIMEOUT)?;
@@ -304,13 +312,6 @@ fn download_and_install(
             tarball: &tarball_bytes,
         },
     )?;
-    if signature == Signature::Skipped {
-        ctx.run_warning(
-            "`cosign` is not installed, so the signature of the release's `SHA256SUMS` was not \
-             checked, only its files against it over HTTPS; install `cosign` 3 or later, or set \
-             `HIPPIUS_INSTALL_REQUIRE_COSIGN=1` to require it",
-        );
-    }
     Ok(Printed::Document(json!({
         "extension": extension.name,
         "version": manifest.version,
@@ -351,6 +352,11 @@ impl Sums {
                 .ok_or_else(|| {
                     Error::internal("the release's `SHA256SUMS` has a line that is not a checksum")
                 })?;
+            if lines.iter().any(|(listed, _)| listed == name) {
+                return Err(Error::internal(format!(
+                    "the release's `SHA256SUMS` lists `{name}` twice"
+                )));
+            }
             lines.push((name.to_owned(), digest.to_ascii_lowercase()));
         }
         Ok(Self(lines))
@@ -592,14 +598,20 @@ fn remove_any(path: &Path) -> Result<()> {
 
 /// Writes `bytes` to the new file `path` with `mode`.
 fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    use std::io::Write as _;
+    write_from(path, &mut &bytes[..], mode)
+}
+
+/// Writes what `reader` holds to the new file `path` with `mode`, never through a link.
+fn write_from(path: &Path, reader: &mut impl std::io::Read, mode: u32) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
         .mode(mode)
         .open(path)
-        .and_then(|mut file| file.write_all(bytes))
+        .and_then(|mut file| std::io::copy(reader, &mut file))
+        .map(drop)
         .map_err(|error| unwritable(path, &error))
 }
 
@@ -613,7 +625,9 @@ struct Release<'a> {
 }
 
 /// Installs `release` into `dir` and points `current` at it; returns the program's path once
-/// it answers as the extension.
+/// it answers as the extension. The caller holds `dir`'s lock ([`lock`]). Until the program
+/// answers, the release it replaces, the same version installed before included, is kept
+/// aside: any failure puts it and `current` back as they were.
 fn place(extension: &Extension, dir: &Path, release: &Release<'_>) -> Result<PathBuf> {
     let Release {
         manifest,
@@ -622,8 +636,18 @@ fn place(extension: &Extension, dir: &Path, release: &Release<'_>) -> Result<Pat
         tarball,
     } = *release;
     let version = manifest.version.as_str();
-    prepare(dir)?;
-    let partial = dir.join(format!(".{version}.partial"));
+    let current = dir.join("current");
+    if fs::symlink_metadata(&current).is_ok_and(|metadata| !metadata.file_type().is_symlink()) {
+        return Err(Error::usage(
+            format!(
+                "`{}` is not a link, so hippius does not replace it",
+                current.display()
+            ),
+            format!("ask the user to remove `{}`", current.display()),
+        ));
+    }
+    let pid = std::process::id();
+    let partial = dir.join(format!(".{version}.partial-{pid}"));
     remove_any(&partial)?;
     let top = format!("{}-{version}-{target}", extension.binary);
     let unpacked = unpack(tarball, &top, extension.binary, &partial)
@@ -633,62 +657,62 @@ fn place(extension: &Extension, dir: &Path, release: &Release<'_>) -> Result<Pat
         return Err(error);
     }
     let final_dir = dir.join(version);
-    let replaced = dir.join(format!(".{version}.replaced-{}", std::process::id()));
-    if fs::symlink_metadata(&final_dir).is_ok() {
+    let replaced = dir.join(format!(".{version}.replaced-{pid}"));
+    let kept = fs::symlink_metadata(&final_dir).is_ok();
+    if kept {
         fs::rename(&final_dir, &replaced).map_err(|error| unwritable(&final_dir, &error))?;
     }
-    fs::rename(&partial, &final_dir).map_err(|error| unwritable(&final_dir, &error))?;
-    drop(remove_any(&replaced));
-    let current = dir.join("current");
     let previous = fs::read_link(&current).ok();
-    if let Ok(metadata) = fs::symlink_metadata(&current)
-        && !metadata.file_type().is_symlink()
-    {
-        return Err(Error::usage(
-            format!(
-                "`{}` is not a link, so hippius does not replace it",
-                current.display()
-            ),
-            format!("ask the user to remove `{}`", current.display()),
-        ));
-    }
-    point(dir, Path::new(version))?;
-    let installed = final_dir.join(extension.binary);
-    let answered = lookup::find(extension).and_then(|found| {
-        let program =
-            fs::canonicalize(&installed).map_err(|error| unwritable(&installed, &error))?;
-        probe::describe(extension, &program, None).map_err(|problem| {
-            if problem.kind == "incompatible" {
-                Error::extension_incompatible(extension.name, problem.reason, extension.install)
-            } else {
-                Error::internal(format!(
-                    "the installed `{}` does not answer as the {} extension: {}",
-                    installed.display(),
-                    extension.name,
-                    problem.reason
-                ))
-            }
-        })?;
-        Ok((found, program))
-    });
-    let (found, program) = match answered {
-        Ok(answered) => answered,
+    let installed = fs::rename(&partial, &final_dir)
+        .map_err(|error| unwritable(&final_dir, &error))
+        .and_then(|()| point(dir, Path::new(version)))
+        .and_then(|()| answers(extension, dir, version));
+    match installed {
+        Ok(program) => {
+            drop(remove_any(&replaced));
+            prune(dir, version, previous.as_deref());
+            Ok(program)
+        }
         Err(error) => {
             // Back to the release that ran before, or to none.
-            match &previous {
-                Some(previous) if previous != Path::new(version) => drop(point(dir, previous)),
+            drop(remove_any(&final_dir));
+            drop(remove_any(&partial));
+            let restored = !kept || fs::rename(&replaced, &final_dir).is_ok();
+            match previous {
+                Some(previous) if restored || previous != Path::new(version) => {
+                    drop(point(dir, &previous));
+                }
                 _ => drop(remove_any(&current)),
             }
-            drop(remove_any(&final_dir));
-            return Err(error);
+            Err(error)
         }
-    };
+    }
+}
+
+/// The installed program of `version` in `dir`, once `current` points at it: it must be the
+/// one the lookup finds, and answer `__hippius metadata` as the extension.
+fn answers(extension: &Extension, dir: &Path, version: &str) -> Result<PathBuf> {
+    let installed = dir.join(version).join(extension.binary);
+    let found = lookup::find(extension)?;
+    let program = fs::canonicalize(&installed).map_err(|error| unwritable(&installed, &error))?;
+    probe::describe(extension, &program, None).map_err(|problem| {
+        if problem.kind == "incompatible" {
+            Error::extension_incompatible(extension.name, problem.reason, extension.install)
+        } else {
+            Error::internal(format!(
+                "the installed `{}` does not answer as the {} extension: {}",
+                installed.display(),
+                extension.name,
+                problem.reason
+            ))
+        }
+    })?;
     if found.as_deref() != Some(program.as_path()) {
-        // A program beside `hippius` comes first, so the one installed here does not run.
+        // A program beside `hippius` comes first, so the one installed here would not run.
         return Err(Error::usage(
             format!(
-                "the {} extension `{version}` is installed in `{}`, but hippius runs `{}` before \
-                 it",
+                "the {} extension `{version}` would be installed in `{}`, but hippius runs `{}` \
+                 before it, so nothing was installed",
                 extension.name,
                 dir.display(),
                 found.map_or_else(String::new, |found| found.display().to_string())
@@ -696,8 +720,17 @@ fn place(extension: &Extension, dir: &Path, release: &Release<'_>) -> Result<Pat
             "ask the user to remove that program, so hippius runs the installed one",
         ));
     }
-    prune(dir, version, previous.as_deref());
     Ok(program)
+}
+
+/// Prepares `dir` ([`prepare`]) and takes its exclusive lock, held until the returned file is
+/// dropped, so two installs do not unpack or prune at once: the second waits for the first.
+fn lock(dir: &Path) -> Result<fs::File> {
+    prepare(dir)?;
+    let file = fs::File::open(dir).map_err(|error| unwritable(dir, &error))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|error| unwritable(dir, &error.into()))?;
+    Ok(file)
 }
 
 /// Points the `current` link of `dir` at `version`, a name in `dir`, in one rename.
@@ -733,9 +766,10 @@ fn prune(dir: &Path, version: &str, previous: Option<&Path>) {
 /// Unpacks the gzip-compressed tarball `bytes` into the new directory `into`. Every member
 /// must be under the one top directory `top`, which is dropped; the top directory may hold
 /// only the program `binary`, `_internal/`, and `LICENSE`. A member is a regular file, a
-/// directory, or a symbolic link whose target stays inside the top directory; none is
-/// absolute, holds `..`, sits under a link, or comes twice; and all of them hold at most
-/// [`MAX_UNPACKED`] bytes in at most [`MAX_MEMBERS`] members.
+/// directory, or a symbolic link whose target stays inside the top directory ([`link_stays_inside`]);
+/// none is absolute, holds `..`, sits under a link (in any letter case, for a file system
+/// that ignores it), or comes twice; nothing is written through a link; and all of them hold
+/// at most [`MAX_UNPACKED`] bytes in at most [`MAX_MEMBERS`] members.
 fn unpack(bytes: &[u8], top: &str, binary: &str, into: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
     let refused = |why: String| {
@@ -759,8 +793,8 @@ fn unpack(bytes: &[u8], top: &str, binary: &str, into: &Path) -> Result<()> {
             return Err(refused(format!("holds more than {MAX_MEMBERS} members")));
         }
         let mut entry = entry.map_err(|error| refused(format!("cannot be read: {error}")))?;
-        let size = entry.header().size().unwrap_or(u64::MAX);
-        total = total.saturating_add(size);
+        // The size as a PAX header gives it, when it does.
+        total = total.saturating_add(entry.size());
         if total > MAX_UNPACKED {
             return Err(refused(format!(
                 "unpacks to more than {} MiB",
@@ -773,7 +807,7 @@ fn unpack(bytes: &[u8], top: &str, binary: &str, into: &Path) -> Result<()> {
             into,
             links: &links,
         }
-        .unpack(&mut entry, size)
+        .unpack(&mut entry)
         .map_err(|why| match why {
             Refusal::Archive(why) => refused(why),
             Refusal::Write(error) => error,
@@ -800,7 +834,7 @@ enum Refusal {
 /// What a member was, once unpacked.
 #[derive(Debug)]
 enum Unpacked {
-    /// A link, at this path below the top directory.
+    /// A link, at this path below the top directory, in lower case ([`folded`]).
     Link(PathBuf),
     /// The program; whether it is executable.
     Program(bool),
@@ -813,17 +847,16 @@ struct Member<'a> {
     top: &'a str,
     binary: &'a str,
     into: &'a Path,
+    /// The links unpacked so far, in lower case.
     links: &'a [PathBuf],
 }
 
 impl Member<'_> {
-    /// Unpacks `entry`, whose header gives `size` bytes, as [`unpack`] says.
+    /// Unpacks `entry` as [`unpack`] says.
     fn unpack<R: std::io::Read>(
         &self,
         entry: &mut tar::Entry<'_, R>,
-        size: u64,
     ) -> std::result::Result<Unpacked, Refusal> {
-        use std::os::unix::fs::DirBuilderExt as _;
         let refused = |why: String| Refusal::Archive(why);
         let Self {
             top,
@@ -846,23 +879,19 @@ impl Member<'_> {
         if first != binary && first != "_internal" && first != "LICENSE" {
             return Err(refused(format!("has the unexpected member `{shown}`")));
         }
-        if links.iter().any(|link| relative.starts_with(link)) {
+        let folded = folded(&relative);
+        if links.iter().any(|link| folded.starts_with(link)) {
             return Err(refused(format!("has the member `{shown}` under a link")));
         }
         let path = into.join(&relative);
         let kind = entry.header().entry_type();
-        let directory = |path: &Path| {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o755)
-                .create(path)
-                .map_err(|error| Refusal::Write(unwritable(path, &error)))
-        };
         if kind.is_dir() {
-            directory(&path)?;
+            real_dirs(into, &relative)
+                .map_err(|error| Refusal::Write(unwritable(&path, &error)))?;
             return Ok(Unpacked::Other);
         }
-        directory(path.parent().unwrap_or(into))?;
+        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
+        real_dirs(into, parent).map_err(|error| Refusal::Write(unwritable(&path, &error)))?;
         if fs::symlink_metadata(&path).is_ok() {
             return Err(refused(format!("has the member `{shown}` twice")));
         }
@@ -881,7 +910,7 @@ impl Member<'_> {
             }
             std::os::unix::fs::symlink(&target, &path)
                 .map_err(|error| Refusal::Write(unwritable(&path, &error)))?;
-            return Ok(Unpacked::Link(relative));
+            return Ok(Unpacked::Link(folded));
         }
         if !kind.is_file() {
             return Err(refused(format!(
@@ -891,18 +920,40 @@ impl Member<'_> {
         // Read, write, and execute for the owner as the tarball has them, and read and execute
         // for the others; never writable by them, set-user-ID, or set-group-ID.
         let mode = (entry.header().mode().unwrap_or(0o644) & 0o755) | 0o600;
-        let mut contents = Vec::new();
-        entry
-            .take(size)
-            .read_to_end(&mut contents)
-            .map_err(|error| refused(format!("cannot be read: {error}")))?;
-        write_new(&path, &contents, mode).map_err(Refusal::Write)?;
+        let size = entry.size();
+        write_from(&path, &mut std::io::Read::by_ref(entry).take(size), mode)
+            .map_err(Refusal::Write)?;
         Ok(if relative.as_os_str() == binary {
             Unpacked::Program(mode & 0o100 != 0)
         } else {
             Unpacked::Other
         })
     }
+}
+
+/// `path` in lower case, to compare members on a file system that ignores letter case.
+fn folded(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
+/// Creates the directories of `relative` under `into` one at a time, each a real directory:
+/// a link or a file where one must go is an error, so nothing is written through a link.
+fn real_dirs(into: &Path, relative: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let mut path = into.to_path_buf();
+    for component in relative.components() {
+        path.push(component);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::other(
+                    "a member is in the way of a directory",
+                ));
+            }
+            Err(_) => fs::DirBuilder::new().mode(0o755).create(&path)?,
+        }
+    }
+    Ok(())
 }
 
 /// `path`, a member's path, below `top`, when it is there and has only plain names (a leading
@@ -926,14 +977,17 @@ fn member_path(path: &Path, top: &str) -> Option<PathBuf> {
 }
 
 /// Whether a link at `link`, a path below the top directory, to `target` resolves inside the
-/// top directory: `target` is relative, and its `..` never climb above it.
+/// top directory: `target` is relative, its `..` all come first and never climb above it, and
+/// names follow. So it only climbs through the real directories the link is in, never through
+/// another link (`b -> .` then `a -> b/b/../..` would climb out), and goes down from there.
 fn link_stays_inside(link: &Path, target: &Path) -> bool {
     let mut depth = link.components().count().saturating_sub(1);
+    let mut named = false;
     for component in target.components() {
         match component {
-            Component::Normal(_) => depth += 1,
+            Component::Normal(_) => named = true,
             Component::CurDir => {}
-            Component::ParentDir if depth > 0 => depth -= 1,
+            Component::ParentDir if depth > 0 && !named => depth -= 1,
             _ => return false,
         }
     }
@@ -1076,6 +1130,8 @@ mod tests {
         ));
         assert!(inside("_internal/a/b", "../c"));
         assert!(inside("_internal/a", "./b"));
+        assert!(!inside("_internal/a", "b/b/../.."));
+        assert!(!inside("_internal/a/c", "../b/../.."));
         assert!(inside("_internal/a", "../hippius-drive"));
         assert!(!inside("_internal/a", "../../x"));
         assert!(!inside("_internal/a", "/etc/passwd"));
@@ -1097,6 +1153,12 @@ mod tests {
         );
         assert!(sums.digest("c").is_err());
         assert!(Sums::parse(b"nothex  a\n").is_err());
+        let twice = format!("{digest}  a.tar.gz\n{digest} *a.tar.gz\n");
+        let error = Sums::parse(twice.as_bytes()).unwrap_err();
+        assert_eq!(
+            error.message(),
+            "the release's `SHA256SUMS` lists `a.tar.gz` twice"
+        );
     }
 
     /// The require variable reads as `scripts/install.sh` reads it, and the cosign banner's
@@ -1234,6 +1296,24 @@ mod tests {
             ("t/_internal/l/x", Some(b"x")),
         ]));
         assert!(error.contains("`t/_internal/l/x` under a link"), "{error}");
+        let folded = message(unpacked(&[
+            program,
+            ("t/_internal/a -> x", None),
+            ("t/_internal/A/x", Some(b"x")),
+        ]));
+        assert!(
+            folded.contains("`t/_internal/A/x` under a link"),
+            "{folded}"
+        );
+        let chain = message(unpacked(&[
+            program,
+            ("t/_internal/b -> .", None),
+            ("t/_internal/a -> b/b/b/b/../../../../..", None),
+        ]));
+        assert!(
+            chain.contains("`t/_internal/a` to `b/b/b/b/../../../../..`, outside"),
+            "{chain}"
+        );
         let error = unpacked(&[
             program,
             ("t/_internal", Some(b"x")),
@@ -1253,6 +1333,34 @@ mod tests {
         assert!(
             error.contains(&format!("more than {MAX_MEMBERS} members")),
             "{error}"
+        );
+    }
+
+    /// The cap counts the size a PAX header gives, not the smaller one of the plain header.
+    #[test]
+    fn the_size_cap_reads_the_pax_size() {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let size = (MAX_UNPACKED + 1).to_string();
+        builder
+            .append_pax_extensions([("size", size.as_bytes())])
+            .unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(0);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "t/_internal/big", &[][..])
+            .unwrap();
+        let bytes = builder.into_inner().unwrap().finish().unwrap();
+        let scratch = Scratch::new("pax");
+        let error = unpack(&bytes, "t", "hippius-drive", &scratch.0.join("into")).unwrap_err();
+        assert!(
+            error.message().contains("unpacks to more than"),
+            "{}",
+            error.message()
         );
     }
 
