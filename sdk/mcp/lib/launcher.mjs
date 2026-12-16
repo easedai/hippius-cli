@@ -28,15 +28,16 @@ import { pipeline } from "node:stream/promises";
 export const MIN_CLI_VERSION = "0.29.0";
 
 /**
- * CLI release the launcher downloads when no `hippius` is installed, or `null` while no
- * release ships a `hippius` binary. While it is `null`, `bootstrapCli` refuses to download.
+ * CLI release the launcher downloads when no `hippius` is installed. While it is `null`,
+ * `bootstrapCli` refuses to download.
  *
- * At the first release that ships `hippius`, in one commit: set this to that version, raise
- * `MIN_CLI_VERSION` to it, and fill all four `PINNED_TARBALL_SHA256` entries. The "release
- * pin" test fails on a partial update.
+ * To move the pin, in one commit: set this to the new version, fill all four
+ * `PINNED_TARBALL_SHA256` entries from that release's `SHA256SUMS` (after checking its
+ * Sigstore bundle), and set the `server.json` PyPI version to match. The "release pin" test
+ * fails on a partial update.
  * @type {string | null}
  */
-export const PINNED_CLI_VERSION = "0.29.0";
+export const PINNED_CLI_VERSION = "0.30.0";
 
 /** Binary name, release tarball prefix and tar member name, kept in one place. */
 export const CLI_BIN_NAME = "hippius";
@@ -52,10 +53,10 @@ export const MAX_METADATA_BYTES = 256 * 1024;
  * @type {Record<string, string>}
  */
 export const PINNED_TARBALL_SHA256 = {
-  "aarch64-apple-darwin": "1f758a05a720770f18ab20b9a8d14b5b8e9b94ce50748c8da5fa922a6e229dbc",
-  "aarch64-unknown-linux-musl": "9d2a92907643b31d1ca9d1a207865e518f49a0ce7c03c08f66929574a8c3968c",
-  "x86_64-apple-darwin": "0a62994474cb124584b042551c796c6af193e4620261882b158346b565fee5a8",
-  "x86_64-unknown-linux-musl": "7eef2ce4f06781a28c875bbb7faa42017017eddaaf65f7a889ce293e078bcf22",
+  "aarch64-apple-darwin": "5a931fefb31916ea98c4abd5ffd41cb089817b1b7d848f1e9cf8207aed2d0ffc",
+  "aarch64-unknown-linux-musl": "3916a56eda48df413215ae5ba3950998beaaf10be471749a22b4e6bc7128a0c3",
+  "x86_64-apple-darwin": "51b85c6b3b5a98889fc797f3ece0b836872cc61c24069744dc8822fc611f4847",
+  "x86_64-unknown-linux-musl": "1e8f197f66073cdb0154864e60e41b933253a619f46ffe19ec5d16c77308351a",
 };
 
 export const ALLOWED_DOWNLOAD_HOSTS = new Set([
@@ -303,14 +304,13 @@ export function findInstalledCli(opts = {}) {
 function installHint(minVersion, pinnedVersion) {
   if (pinnedVersion === null) {
     return (
-      "no CLI release ships the 'hippius' command yet: run 'uvx --from hippius hipc mcp' until " +
-      "one does, or build the CLI yourself and put hippius on PATH or set HIPPIUS_BIN"
+      "run 'uvx --from hippius hippius mcp', or install hippius ('pip install -U hippius') " +
+      "and put it on PATH or set HIPPIUS_BIN"
     );
   }
   return (
-    `install hippius >= ${minVersion} yourself ('pip install -U hippius', or ` +
-    "'brew trust thenervelab/tap' then 'brew install thenervelab/tap/hippius') " +
-    "and put it on PATH or set HIPPIUS_BIN"
+    `install hippius >= ${minVersion} yourself ('pip install -U hippius') ` +
+    "and put it on PATH or set HIPPIUS_BIN, or run 'uvx --from hippius hippius mcp'"
   );
 }
 
