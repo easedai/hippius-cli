@@ -291,7 +291,8 @@ pub(crate) enum SandboxJobs {
     ///
     /// Lists every job directory under /tmp/.hippius-jobs/ inside the attested guest VM over
     /// end-to-end TLS 1.3 mTLS, returning items (job_id, sandbox_id, pid, status, exit_code, cmd,
-    /// cwd, started_at, stdout_bytes, stderr_bytes) with next_page_token null.
+    /// cwd, started_at, stdout_bytes, stderr_bytes) with next_page_token null. status is running,
+    /// succeeded, failed, killed, or lost.
     #[command(after_help = examples(&[
         "hippius sandbox jobs list sbx_0123456789abcdef01234567",
     ]))]
@@ -299,8 +300,8 @@ pub(crate) enum SandboxJobs {
     /// One detached background job inside a ready confidential sandbox, with its live status and exit code
     ///
     /// Inspects /tmp/.hippius-jobs/<job_id>/ inside the attested guest VM over end-to-end TLS 1.3
-    /// mTLS and prints the job's metadata, pid, running/succeeded/failed/killed status, exit_code,
-    /// and captured log sizes.
+    /// mTLS and prints the job's metadata, pid, running/succeeded/failed/killed/lost status, exit_code,
+    /// and captured log sizes. A lost job is gone with no exit code recorded and no jobs kill.
     #[command(after_help = examples(&[
         "hippius sandbox jobs get sbx_0123456789abcdef01234567 job_0123456789abcdef01234567",
     ]))]
@@ -319,7 +320,7 @@ pub(crate) enum SandboxJobs {
     /// Sends SIGTERM to the detached job's process group inside the attested guest VM over
     /// end-to-end TLS 1.3 mTLS, and SIGKILL when a process of the group still runs about 3 seconds
     /// later. Prints status killed once the whole group is gone; a job that had already ended keeps
-    /// its own status (succeeded, failed, or killed) with already_exited true, and a group that
+    /// its own status (succeeded, failed, killed, or lost) with already_exited true, and a group that
     /// outlives SIGKILL fails as unavailable. Needs --yes because terminating a running background
     /// job stops its work immediately.
     #[command(alias = "cancel")]
