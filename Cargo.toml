@@ -144,8 +144,9 @@ unused_extern_crates = "warn"
 unused_import_braces = "warn"
 # The edition 2024 default, stated so it holds whatever the edition.
 static_mut_refs = "deny"
-# Declare every custom cfg here, so a typo in a cfg name warns. The code uses none today.
-unexpected_cfgs = { level = "warn", check-cfg = [] }
+# Declare every custom cfg here, so a typo in a cfg name warns. `coverage`: set by cargo-llvm-cov;
+# crates/hippius-cli/src/interrupt.rs exits instead of dying by a signal under it.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"

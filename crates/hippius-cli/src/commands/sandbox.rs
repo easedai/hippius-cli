@@ -387,8 +387,8 @@ fn create_with_connect(
     let owner_pk_hex = owner_key.public_key_hex();
     let request = build_create_request(args, &owner_pk_hex, &action);
     // From here a signal may end the run after the launch went out (#228), so it reports what
-    // may have been done instead of ending silently.
-    crate::interrupt::report_on_signal(
+    // may have been done instead of ending silently, until this returns.
+    let _sent = crate::interrupt::report_on_signal(
         ctx.mode(),
         launch_interrupted(args.idempotency_key.as_deref()),
     );
@@ -403,7 +403,7 @@ fn create_with_connect(
     if args.no_wait {
         return Ok(Printed::Document(launched));
     }
-    crate::interrupt::report_on_signal(ctx.mode(), wait_interrupted(&launched));
+    let _waiting = crate::interrupt::report_on_signal(ctx.mode(), wait_interrupted(&launched));
     // The launch answer alone holds the one-time `netbird_setup` block; the polled documents
     // do not, so it is carried into whatever document the command prints, success or failure.
     let netbird_setup = launched.get("netbird_setup").cloned();
@@ -591,15 +591,13 @@ fn stands_hint(id: &str) -> String {
 
 /// What a signal prints once the launch may have been sent and before its answer came: a
 /// sandbox may run, and be billed, with no id to show for it. `unavailable`, as a launch whose
-/// connection broke after it was sent is, and `partial`. The API answers a repeat of the same
-/// `--idempotency-key` with the first launch's answer rather than launching again, so with a key
-/// the hint names that repeat.
+/// connection broke after it was sent is, and `partial`. The API deduplicates launches on the
+/// `--idempotency-key`, so with a key the hint names a repeat with the same one.
 fn launch_interrupted(idempotency_key: Option<&str>) -> Error {
     let hint = match idempotency_key {
         Some(key) => format!(
-            "run `{SANDBOX_LIST_COMMAND}` to see whether it was launched, or run the same \
-             `hippius sandbox create` with `--idempotency-key {}` again to get its answer \
-             without launching a second sandbox",
+            "run `{SANDBOX_LIST_COMMAND}` to see whether it was launched before running the \
+             command again with the same `--idempotency-key {}`, which the API deduplicates on",
             phrase::shell_word(key)
         ),
         None => format!(
@@ -607,14 +605,17 @@ fn launch_interrupted(idempotency_key: Option<&str>) -> Error {
              command again"
         ),
     };
-    Error::new(
+    let error = Error::new(
         Failure::Unavailable,
         "the run was interrupted after the sandbox launch was sent and before its answer came, \
          so a sandbox may have been launched and billed",
     )
     .with_side_effects(SideEffects::Partial)
-    .with_details(json!({ "idempotency_key": idempotency_key }))
-    .with_hint(hint)
+    .with_hint(hint);
+    match idempotency_key {
+        Some(key) => error.with_details(json!({ "idempotency_key": key })),
+        None => error,
+    }
 }
 
 /// What a signal prints once the launch was answered: the launch answer on stdout, so its id is
@@ -1539,7 +1540,7 @@ mod tests {
         );
         assert!(hint.contains("`--idempotency-key idem-1`"), "{hint}");
         let keyless = launch_interrupted(None);
-        assert_eq!(keyless.details(), Some(&json!({"idempotency_key": null})));
+        assert_eq!(keyless.details(), None);
         assert!(!keyless.hint().unwrap().contains("--idempotency-key"));
 
         let launched = json!({"sandbox_id": "sbx_0123456789abcdef01234567", "status": "pending"});

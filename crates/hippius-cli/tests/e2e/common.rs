@@ -1216,12 +1216,34 @@ pub(crate) fn assert_no_secret_in(text: &str) {
     assert_no_phrase(text, "the output");
 }
 
+/// Asserts that `status` is the end by `signal` ([`Run::assert_ended_by`]).
+pub(crate) fn assert_ended_by(
+    status: std::process::ExitStatus,
+    signal: rustix::process::Signal,
+    stderr: &str,
+) {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    if cfg!(coverage) {
+        assert_eq!(status.code(), Some(128 + signal.as_raw()), "{stderr}");
+    } else {
+        assert_eq!(status.signal(), Some(signal.as_raw()), "{stderr}");
+    }
+}
+
 /// The result of one `hippius` run.
 pub(crate) struct Run(Output);
 
 impl Run {
     pub(crate) fn code(&self) -> Option<i32> {
         self.0.status.code()
+    }
+
+    /// Asserts that the run ended by `signal`, as its default action ends a process. Under
+    /// `cargo llvm-cov` (`cfg(coverage)`), `hippius` exits with `128 +` its number instead, the
+    /// status a shell reports for it, so the run still writes its coverage profile.
+    pub(crate) fn assert_ended_by(&self, signal: rustix::process::Signal) {
+        assert_ended_by(self.0.status, signal, self.stderr());
     }
 
     pub(crate) fn stdout(&self) -> &str {
