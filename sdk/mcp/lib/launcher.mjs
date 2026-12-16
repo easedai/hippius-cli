@@ -309,7 +309,8 @@ function installHint(minVersion, pinnedVersion) {
     );
   }
   return (
-    `install hippius >= ${minVersion} yourself ('pip install -U hippius') ` +
+    `install hippius >= ${minVersion} yourself ('pip install -U hippius' or ` +
+    "'brew install thenervelab/tap/hippius') " +
     "and put it on PATH or set HIPPIUS_BIN, or run 'uvx --from hippius hippius mcp'"
   );
 }

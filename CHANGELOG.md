@@ -6,6 +6,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `@hippius/mcp` (`sdk/mcp`): the README gives `brew install thenervelab/tap/hippius` again, now that the tap publishes the `hippius` formula, and the launcher's install hint names it after `pip install -U hippius`.
+
 ### Fixed
 
 - `hippius sandbox create` no longer exits silently when SIGINT (Ctrl-C) or SIGTERM ends it after its launch may have been sent, which left a billed sandbox with no id. Before the launch answer, it prints an `unavailable` error with `side_effects: partial`, `details.idempotency_key`, and a hint naming `hippius sandbox list` and, with `--idempotency-key`, a repeat with the same key that gets the first launch's answer; during the wait, it prints the launch answer on stdout and a `partial_failure` naming the sandbox. It still exits 130 or 143, as the default action would. An interrupt before the launch is sent, `--dry-run`, and every other command are unchanged. `TENETS.md` tenet 4 names this one signal handler. New dependency: `signal-hook` (no default features; `iterator`) ([#228](https://github.com/thenervelab/hippius-cli/issues/228)).

@@ -13,7 +13,7 @@ Official [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server
 
 The server itself is the `hippius` CLI, run as `hippius mcp` over stdio. This repository holds `@hippius/mcp`, a zero-dependency Node.js (`>= 20`) launcher that finds an installed `hippius`, or downloads a pinned and verified release of it, and starts `hippius mcp`.
 
-The CLI command was renamed from `hipc` to `hippius` in 0.29.0. This launcher needs `hippius` 0.29.0 or later, and without one on `PATH` it downloads the pinned `v0.30.0` release. The Homebrew tap still installs `hipc` 0.28.0: until a `hippius` formula ships, install the CLI with `pip` or `uvx`.
+The CLI command was renamed from `hipc` to `hippius` in 0.29.0. This launcher needs `hippius` 0.29.0 or later, and without one on `PATH` it downloads the pinned `v0.30.0` release. Homebrew installs the CLI as `thenervelab/tap/hippius`, which replaces the tap's `hipc` formula.
 
 ## MCP or CLI?
 
@@ -67,7 +67,10 @@ args = ["--from", "hippius", "hippius", "mcp"]
 pip install --upgrade hippius
 ```
 
-The Homebrew formula `thenervelab/tap/hippius` is not published yet: the tap's `hipc` formula still installs `hipc` 0.28.0.
+```sh
+brew trust thenervelab/tap
+brew install thenervelab/tap/hippius
+```
 
 ## Authentication
 
