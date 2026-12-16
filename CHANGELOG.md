@@ -6,6 +6,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-16
+
+The drive extension is now `hippius-drive`, installed with `hippius drive install`; `hippius` enforces its `min_host` (`hippius-drive` 0.4.0 needs 0.31.0); the extension contract's environment variables are renamed to `HIPPIUS_EXT_*`; and the Homebrew drive formula is gone. The breaking changes touch only pre-release builds of the extension, since none was ever released.
+
 ### Added
 
 - `hippius drive install [--version X.Y.Z]` installs the drive extension, only when asked and confirmed (`--yes`; a prompt at a terminal; `confirmation_required` under `CI`, `AI_AGENT`, or with no terminal; `--dry-run` prints the plan and downloads nothing). It downloads the frozen `hippius-drive` build for this machine from the `thenervelab/hippius-drive-sdk` GitHub releases (HTTPS to `github.com`, `objects.githubusercontent.com`, and `release-assets.githubusercontent.com` only, at most 5 redirects, size caps), checks the manifest and tarball against the release's `SHA256SUMS`, checks that file's signature with `cosign` 3 or later when it is on `PATH` (as `scripts/install.sh` does: skipped with a warning without it unless `HIPPIUS_INSTALL_REQUIRE_COSIGN` is set), refuses a release of another contract or one whose `min_host` is newer than this `hippius` (`extension_incompatible`), unpacks it member by member into `~/.hippius/extensions/drive/<version>/` (no member outside the top directory, through a link, or a link that climbs out, letter case ignored), swaps the `current` link to it, and checks that the program answers `__hippius metadata`, all under a lock on the install directory; a failure leaves the release before it, the same version's included, and `current` as they were. Running it again upgrades. It prints `{extension, version, path, verified: {sha256, signature}}`. A machine with no build (Windows, Intel macOS, Linux without glibc 2.35) gets `usage` naming `pip install hippius-drive`. New dependencies: `flate2` (pure-Rust backend) and `tar` (no default features), to read the GNU tarball.
