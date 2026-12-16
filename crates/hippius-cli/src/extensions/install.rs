@@ -569,10 +569,8 @@ fn prepare(dir: &Path) -> Result<()> {
         ));
     }
     if metadata.mode() & 0o077 != 0 {
-        at(
-            dir,
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)),
-        )?;
+        let private = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        at(dir, private)?;
     }
     Ok(())
 }
