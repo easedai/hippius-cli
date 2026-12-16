@@ -1556,11 +1556,7 @@ mod tests {
         );
         // An answer with no id still goes to stdout, and the hint lists the sandboxes.
         let no_id = wait_interrupted(&json!({"status": "pending"}));
-        assert!(
-            no_id.message().contains("launched a sandbox,"),
-            "{}",
-            no_id.message()
-        );
+        assert!(no_id.message().contains("launched a sandbox,"));
         assert_eq!(
             no_id.hint(),
             Some("run `hippius sandbox list` to find the new sandbox")
