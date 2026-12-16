@@ -160,6 +160,17 @@ fn unsupported(extension: &Extension, what: &str) -> Error {
     .with_details(json!({"extension": extension.name, "platform_supported": false}))
 }
 
+/// `found`, this machine's target, or the refusal of a machine with none ([`unsupported`]).
+fn supported(
+    extension: &Extension,
+    found: std::result::Result<&'static str, String>,
+) -> Result<&'static str> {
+    match found {
+        Ok(target) => Ok(target),
+        Err(what) => Err(unsupported(extension, &what)),
+    }
+}
+
 /// Where the releases are, and the hosts a download may reach.
 fn releases() -> (String, Allowed) {
     #[cfg(debug_assertions)]
@@ -205,7 +216,7 @@ pub(crate) fn run(
             "pass `--version` such as `0.4.0`, or leave it out for the latest release",
         ));
     }
-    let target = target().map_err(|what| unsupported(extension, &what))?;
+    let target = supported(extension, target())?;
     let dir = super::install_dir(extension).ok_or_else(|| {
         Error::usage(
             "`HOME` is not set, so the extension has no install directory",
@@ -508,7 +519,7 @@ fn verify_signature(
     let checked = (|| {
         write_new(&work.join(SUMS), sums, 0o600)?;
         write_new(&work.join(BUNDLE), &bundle, 0o600)?;
-        let out = super::scrubbed(cosign)
+        let verified = super::scrubbed(cosign)
             .arg("verify-blob")
             .arg("--bundle")
             .arg(work.join(BUNDLE))
@@ -518,17 +529,18 @@ fn verify_signature(
             .arg(ISSUER)
             .arg(work.join(SUMS))
             .stdin(Stdio::null())
-            .output()
-            .map_err(|error| Error::internal(format!("`cosign` could not be started: {error}")))?;
-        if out.status.success() {
-            Ok(Signature::Verified)
-        } else {
-            Err(Error::internal(format!(
-                "the signature of the release's `SHA256SUMS` does not verify, so nothing was \
-                 installed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )))
+            .output();
+        if verified.as_ref().is_ok_and(|out| out.status.success()) {
+            return Ok(Signature::Verified);
         }
+        // What `cosign` said, or nothing when it could not be started.
+        let said = verified
+            .map(|out| String::from_utf8_lossy(&out.stderr).trim().to_owned())
+            .unwrap_or_default();
+        Err(Error::internal(format!(
+            "the signature of the release's `SHA256SUMS` does not verify, so nothing was \
+             installed: {said}"
+        )))
     })();
     drop(fs::remove_dir_all(&work));
     checked
@@ -539,12 +551,14 @@ fn verify_signature(
 /// it open to no one else, as the lookup requires.
 fn prepare(dir: &Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|error| unwritable(dir, &error))?;
-    let metadata = fs::symlink_metadata(dir).map_err(|error| unwritable(dir, &error))?;
+    at(
+        dir,
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir),
+    )?;
+    let metadata = at(dir, fs::symlink_metadata(dir))?;
     if !metadata.is_dir() || metadata.uid() != rustix::process::geteuid().as_raw() {
         return Err(Error::usage(
             format!(
@@ -555,10 +569,25 @@ fn prepare(dir: &Path) -> Result<()> {
         ));
     }
     if metadata.mode() & 0o077 != 0 {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .map_err(|error| unwritable(dir, &error))?;
+        at(
+            dir,
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)),
+        )?;
     }
     Ok(())
+}
+
+/// `result`, with an error of the file system at `path` as [`unwritable`]'s.
+fn at<T>(path: &Path, result: std::io::Result<T>) -> Result<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) => Err(unwritable(path, &error)),
+    }
+}
+
+/// [`at`], as a member's [`Refusal::Write`].
+fn written<T>(path: &Path, result: std::io::Result<T>) -> std::result::Result<T, Refusal> {
+    at(path, result).map_err(Refusal::Write)
 }
 
 /// The refusal of a path the install cannot write.
@@ -575,10 +604,7 @@ fn private_dir(dir: &Path, name: &str) -> Result<PathBuf> {
     prepare(dir)?;
     let path = dir.join(name);
     remove_any(&path)?;
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&path)
-        .map_err(|error| unwritable(&path, &error))?;
+    at(&path, fs::DirBuilder::new().mode(0o700).create(&path))?;
     Ok(path)
 }
 
@@ -604,15 +630,14 @@ fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 /// Writes what `reader` holds to the new file `path` with `mode`, never through a link.
 fn write_from(path: &Path, reader: &mut impl std::io::Read, mode: u32) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    fs::OpenOptions::new()
+    let written = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
         .mode(mode)
         .open(path)
-        .and_then(|mut file| std::io::copy(reader, &mut file))
-        .map(drop)
-        .map_err(|error| unwritable(path, &error))
+        .and_then(|mut file| std::io::copy(reader, &mut file));
+    at(path, written).map(drop)
 }
 
 /// A downloaded release, checked against its `SHA256SUMS`.
@@ -660,11 +685,10 @@ fn place(extension: &Extension, dir: &Path, release: &Release<'_>) -> Result<Pat
     let replaced = dir.join(format!(".{version}.replaced-{pid}"));
     let kept = fs::symlink_metadata(&final_dir).is_ok();
     if kept {
-        fs::rename(&final_dir, &replaced).map_err(|error| unwritable(&final_dir, &error))?;
+        at(&final_dir, fs::rename(&final_dir, &replaced))?;
     }
     let previous = fs::read_link(&current).ok();
-    let installed = fs::rename(&partial, &final_dir)
-        .map_err(|error| unwritable(&final_dir, &error))
+    let installed = at(&final_dir, fs::rename(&partial, &final_dir))
         .and_then(|()| point(dir, Path::new(version)))
         .and_then(|()| answers(extension, dir, version));
     match installed {
@@ -694,7 +718,7 @@ fn place(extension: &Extension, dir: &Path, release: &Release<'_>) -> Result<Pat
 fn answers(extension: &Extension, dir: &Path, version: &str) -> Result<PathBuf> {
     let installed = dir.join(version).join(extension.binary);
     let found = lookup::find(extension)?;
-    let program = fs::canonicalize(&installed).map_err(|error| unwritable(&installed, &error))?;
+    let program = at(&installed, fs::canonicalize(&installed))?;
     probe::describe(extension, &program, None).map_err(|problem| {
         if problem.kind == "incompatible" {
             Error::extension_incompatible(extension.name, problem.reason, extension.install)
@@ -727,9 +751,9 @@ fn answers(extension: &Extension, dir: &Path, version: &str) -> Result<PathBuf> 
 /// dropped, so two installs do not unpack or prune at once: the second waits for the first.
 fn lock(dir: &Path) -> Result<fs::File> {
     prepare(dir)?;
-    let file = fs::File::open(dir).map_err(|error| unwritable(dir, &error))?;
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
-        .map_err(|error| unwritable(dir, &error.into()))?;
+    let file = at(dir, fs::File::open(dir))?;
+    let locked = rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive);
+    at(dir, locked.map_err(std::io::Error::from))?;
     Ok(file)
 }
 
@@ -737,11 +761,10 @@ fn lock(dir: &Path) -> Result<fs::File> {
 fn point(dir: &Path, version: &Path) -> Result<()> {
     let temporary = dir.join(format!(".current-{}", std::process::id()));
     remove_any(&temporary)?;
-    std::os::unix::fs::symlink(version, &temporary)
-        .map_err(|error| unwritable(&temporary, &error))?;
+    at(&temporary, std::os::unix::fs::symlink(version, &temporary))?;
     let current = dir.join("current");
     // A link left behind by a failed rename goes with the next install's prune.
-    fs::rename(&temporary, &current).map_err(|error| unwritable(&current, &error))
+    at(&current, fs::rename(&temporary, &current))
 }
 
 /// Removes the releases in `dir` but `version` and `previous`, the one that ran before it, and
@@ -772,19 +795,11 @@ fn prune(dir: &Path, version: &str, previous: Option<&Path>) {
 /// at most [`MAX_UNPACKED`] bytes in at most [`MAX_MEMBERS`] members.
 fn unpack(bytes: &[u8], top: &str, binary: &str, into: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
-    let refused = |why: String| {
-        Error::internal(format!(
-            "the release tarball {why}, so nothing was installed"
-        ))
-    };
-    fs::DirBuilder::new()
-        .mode(0o755)
-        .create(into)
-        .map_err(|error| unwritable(into, &error))?;
+    let refused = |why: String| tarball_refused(&why);
+    let unreadable = |error: std::io::Error| refused(format!("cannot be read: {error}"));
+    at(into, fs::DirBuilder::new().mode(0o755).create(into))?;
     let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
-    let entries = archive
-        .entries()
-        .map_err(|error| refused(format!("cannot be read: {error}")))?;
+    let entries = archive.entries().map_err(unreadable)?;
     let mut links: Vec<PathBuf> = Vec::new();
     let mut total: u64 = 0;
     let mut program = false;
@@ -792,7 +807,7 @@ fn unpack(bytes: &[u8], top: &str, binary: &str, into: &Path) -> Result<()> {
         if count >= MAX_MEMBERS {
             return Err(refused(format!("holds more than {MAX_MEMBERS} members")));
         }
-        let mut entry = entry.map_err(|error| refused(format!("cannot be read: {error}")))?;
+        let mut entry = entry.map_err(unreadable)?;
         // The size as a PAX header gives it, when it does.
         total = total.saturating_add(entry.size());
         if total > MAX_UNPACKED {
@@ -822,6 +837,13 @@ fn unpack(bytes: &[u8], top: &str, binary: &str, into: &Path) -> Result<()> {
         return Err(refused(format!("has no executable `{top}/{binary}`")));
     }
     Ok(())
+}
+
+/// The refusal of a release tarball, for `why`.
+fn tarball_refused(why: &str) -> Error {
+    Error::internal(format!(
+        "the release tarball {why}, so nothing was installed"
+    ))
 }
 
 /// Why a member was not unpacked: what is wrong with the archive, or a write that failed.
@@ -864,10 +886,11 @@ impl Member<'_> {
             into,
             links,
         } = *self;
+        // A path that cannot be read is empty, and so outside the top directory.
         let raw = entry
             .path()
-            .map_err(|error| refused(format!("has a member whose path cannot be read: {error}")))?
-            .into_owned();
+            .map(std::borrow::Cow::into_owned)
+            .unwrap_or_default();
         let shown = raw.display().to_string();
         let relative = member_path(&raw, top)
             .ok_or_else(|| refused(format!("has the member `{shown}` outside `{top}/`")))?;
@@ -885,31 +908,33 @@ impl Member<'_> {
         }
         let path = into.join(&relative);
         let kind = entry.header().entry_type();
+        let depth = relative.components().count();
         if kind.is_dir() {
-            real_dirs(into, &relative)
-                .map_err(|error| Refusal::Write(unwritable(&path, &error)))?;
+            written(&path, real_dirs(into, relative.components()))?;
             return Ok(Unpacked::Other);
         }
-        let parent = relative.parent().unwrap_or_else(|| Path::new(""));
-        real_dirs(into, parent).map_err(|error| Refusal::Write(unwritable(&path, &error)))?;
+        written(
+            &path,
+            real_dirs(into, relative.components().take(depth - 1)),
+        )?;
         if fs::symlink_metadata(&path).is_ok() {
             return Err(refused(format!("has the member `{shown}` twice")));
         }
         if kind.is_symlink() {
+            // A target that cannot be read is empty, which no link may have.
             let target = entry
                 .link_name()
                 .ok()
                 .flatten()
-                .ok_or_else(|| refused(format!("has the link `{shown}` with no target")))?
-                .into_owned();
+                .map(std::borrow::Cow::into_owned)
+                .unwrap_or_default();
             if !link_stays_inside(&relative, &target) {
                 return Err(refused(format!(
                     "has the link `{shown}` to `{}`, outside the release",
                     target.display()
                 )));
             }
-            std::os::unix::fs::symlink(&target, &path)
-                .map_err(|error| Refusal::Write(unwritable(&path, &error)))?;
+            written(&path, std::os::unix::fs::symlink(&target, &path))?;
             return Ok(Unpacked::Link(folded));
         }
         if !kind.is_file() {
@@ -938,10 +963,13 @@ fn folded(path: &Path) -> PathBuf {
 
 /// Creates the directories of `relative` under `into` one at a time, each a real directory:
 /// a link or a file where one must go is an error, so nothing is written through a link.
-fn real_dirs(into: &Path, relative: &Path) -> std::io::Result<()> {
+fn real_dirs<'a>(
+    into: &Path,
+    relative: impl Iterator<Item = Component<'a>>,
+) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
     let mut path = into.to_path_buf();
-    for component in relative.components() {
+    for component in relative {
         path.push(component);
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {}
@@ -981,6 +1009,9 @@ fn member_path(path: &Path, top: &str) -> Option<PathBuf> {
 /// names follow. So it only climbs through the real directories the link is in, never through
 /// another link (`b -> .` then `a -> b/b/../..` would climb out), and goes down from there.
 fn link_stays_inside(link: &Path, target: &Path) -> bool {
+    if target.as_os_str().is_empty() {
+        return false;
+    }
     let mut depth = link.components().count().saturating_sub(1);
     let mut named = false;
     for component in target.components() {
@@ -1084,6 +1115,11 @@ mod tests {
         );
         assert_eq!(glibc_loader("aarch64"), "/lib/ld-linux-aarch64.so.1");
         assert_eq!(glibc_loader("x86_64"), "/lib64/ld-linux-x86-64.so.2");
+        let drive = &super::super::EXTENSIONS[0];
+        assert_eq!(supported(drive, Ok("x")).unwrap(), "x");
+        let refused = supported(drive, Err("`windows`".to_owned())).unwrap_err();
+        let why = refused.message();
+        assert!(why.contains("(`windows`)"), "{why}");
         let error = unsupported(&super::super::EXTENSIONS[0], "windows x86_64");
         assert_eq!(error.code(), hippius::Code::Usage);
         assert!(
@@ -1131,6 +1167,7 @@ mod tests {
         assert!(inside("_internal/a/b", "../c"));
         assert!(inside("_internal/a", "./b"));
         assert!(!inside("_internal/a", "b/b/../.."));
+        assert!(!inside("_internal/a", ""));
         assert!(!inside("_internal/a/c", "../b/../.."));
         assert!(inside("_internal/a", "../hippius-drive"));
         assert!(!inside("_internal/a", "../../x"));
@@ -1153,6 +1190,7 @@ mod tests {
         );
         assert!(sums.digest("c").is_err());
         assert!(Sums::parse(b"nothex  a\n").is_err());
+        assert!(Sums::parse(&[0xff]).is_err());
         let twice = format!("{digest}  a.tar.gz\n{digest} *a.tar.gz\n");
         let error = Sums::parse(twice.as_bytes()).unwrap_err();
         assert_eq!(
@@ -1188,7 +1226,8 @@ mod tests {
         assert_eq!(manifest.version, "0.4.0");
         assert_eq!(manifest.min_host, "0.31.0");
         for bad in [
-            &br#"{"name":"other","version":"0.4.0","contract":1,"min_host":"0.31.0"}"#[..],
+            &b"not json"[..],
+            br#"{"name":"other","version":"0.4.0","contract":1,"min_host":"0.31.0"}"#,
             br#"{"name":"drive","version":"0.4","contract":1,"min_host":"0.31.0"}"#,
             br#"{"name":"drive","version":"0.4.0","contract":"1","min_host":"0.31.0"}"#,
             br#"{"name":"drive","version":"0.4.0","contract":1}"#,
@@ -1320,6 +1359,9 @@ mod tests {
         assert_eq!(error.code(), hippius::Code::Usage);
         let written = error.message();
         assert!(written.starts_with("hippius cannot write `"), "{written}");
+        let scratch = Scratch::new("garbage");
+        let garbage = unpack(b"not gzip", "t", "hippius-drive", &scratch.0.join("into"));
+        assert!(message(garbage).contains("cannot be read"));
         let many: Vec<(&str, Option<&[u8]>)> = std::iter::once(program)
             .chain(std::iter::repeat_n(("t/_internal/", None), MAX_MEMBERS))
             .collect();
