@@ -148,7 +148,10 @@ fn run_against_a_listener(args: &[&str]) -> (Run, usize) {
 /// Runs `args` in a fresh home holding the files the examples name, against `server`.
 fn run_against(server: &Server, args: &[&str]) -> Run {
     let home = example_home();
+    // `hippius drive install` downloads from the extension's releases, not the API: a port
+    // nothing listens on, so no example reaches GitHub.
     Hippius::against(&home, server)
+        .env("HIPPIUS_TEST_EXT_BASE_URL", "http://127.0.0.1:9")
         .current_dir(home.path())
         .run(args)
 }
