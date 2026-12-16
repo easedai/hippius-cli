@@ -1,13 +1,13 @@
 //! `hippius drive files` and `hippius drive key` with the drive extension installed: `hippius`
-//! finds
-//! `hipc-drive` beside itself or through Homebrew's `opt` link, and replaces itself with it
-//! (contract v1, amendments A to H).
+//! finds `hippius-drive` beside itself or through the `current` link of
+//! `~/.hippius/extensions/drive`, and replaces itself with it (contract v1, amendments A to H).
 //!
 //! The built `hippius` is linked into a temporary directory laid out as an install is, beside a
-//! fake `hipc-drive` script that writes its argv, its `HIPPIUS_*` and `HIPC_*` variables, and
-//! its process command line to the file `FAKE_DRIVE_RECORD` names, and exits with
-//! `FAKE_DRIVE_EXIT`. A debug-only lookup override would not reach the binary the tests run,
-//! and the places are derived from where `hippius` itself is, so the binary moves instead.
+//! fake `hippius-drive` script, or with the script in the test home's install directory, that
+//! writes its argv, its `HIPPIUS_*` and `HIPC_*` variables, and its process command line to the
+//! file `FAKE_DRIVE_RECORD` names, and exits with `FAKE_DRIVE_EXIT`. A debug-only lookup
+//! override would not reach the binary the tests run, and the first place is derived from
+//! where `hippius` itself is, so the binary moves instead.
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -19,23 +19,26 @@ use serde_json::{Value, json};
 
 use crate::common::{Hippius, Home};
 
-/// The fake extension. Under `__hipc` it prints contract v1's documents, or, as
+/// The fake extension. Under `__hippius` it prints contract v1's documents, or, as
 /// `FAKE_DRIVE_PROBE` says, fails, fails for its schema only, prints what is not JSON, names
-/// another extension, or reports a version longer than 64 characters. Started with any
-/// `HIPPIUS_*` or `HIPC_*` variable (a token among them), it fails, so the schema shows the
-/// stub.
+/// another extension, reports a version longer than 64 characters, has no `min_host`, needs a
+/// newer `hippius`, or speaks another contract. Started with any `HIPPIUS_*` or `HIPC_*`
+/// variable (a token among them), it fails, so the schema shows the stub.
 const FAKE: &str = r#"#!/bin/sh
-if [ "$1" = __hipc ]; then
+if [ "$1" = __hippius ]; then
   env | grep -qE '^(HIPPIUS|HIPC)_' && exit 1
   case "$FAKE_DRIVE_PROBE" in
     fail) exit 1 ;;
     schema) [ "$2" = schema ] && exit 1 ;;
     junk) echo 'not json'; exit 0 ;;
-    other) echo '{"contract":1,"name":"other","version":"0.3.0","groups":["files"]}'; exit 0 ;;
-    long) echo '{"contract":1,"name":"drive","version":"0.3.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","groups":["files"]}'; exit 0 ;;
+    other) echo '{"contract":1,"name":"other","version":"0.3.0","min_host":"0.21.0","groups":["files"]}'; exit 0 ;;
+    long) echo '{"contract":1,"name":"drive","version":"0.3.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","min_host":"0.21.0","groups":["files"]}'; exit 0 ;;
+    nohost) echo '{"contract":1,"name":"drive","version":"0.3.0","groups":["files"]}'; exit 0 ;;
+    newer) echo '{"contract":1,"name":"drive","version":"0.3.0","min_host":"999.0.0","groups":["files"]}'; exit 0 ;;
+    contract) echo '{"contract":2,"name":"drive","version":"0.3.0","min_host":"0.21.0","groups":["files"]}'; exit 0 ;;
   esac
   if [ "$2" = metadata ]; then
-    echo '{"contract":1,"name":"drive","version":"0.3.0","min_hipc":"0.21.0","groups":["files","key"],"about":"x"}'
+    echo '{"contract":1,"name":"drive","version":"0.3.0","min_host":"0.21.0","groups":["files","key"],"about":"x"}'
   else
     echo '{"schema_version":1,"commands":[{"path":["files","list"],"effect":"read"},{"path":["key","status"],"effect":"read"}]}'
   fi
@@ -61,7 +64,7 @@ fn fake() -> &'static Path {
     static FAKE_PATH: OnceLock<PathBuf> = OnceLock::new();
     FAKE_PATH.get_or_init(|| {
         let path = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("hipc-drive-fake-{}", std::process::id()));
+            .join(format!("hippius-drive-fake-{}", std::process::id()));
         fs::write(&path, FAKE).expect("write the fake extension");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod 755");
         path
@@ -82,6 +85,8 @@ struct Install {
     hippius: PathBuf,
     /// The directory the extension's program is in, canonical.
     program_dir: PathBuf,
+    /// The home whose install directory holds the program, for [`Install::installed`].
+    home: Option<Home>,
 }
 
 impl Install {
@@ -97,7 +102,7 @@ impl Install {
         root
     }
 
-    /// `bin/hippius` with `bin/hipc-drive` beside it: lookup (1).
+    /// `bin/hippius` with `bin/hippius-drive` beside it: lookup (1).
     fn beside() -> Self {
         let root = Self::root();
         let bin = root.join("bin");
@@ -106,41 +111,52 @@ impl Install {
             Path::new(env!("CARGO_BIN_EXE_hippius")),
             &bin.join("hippius"),
         );
-        link(fake(), &bin.join("hipc-drive"));
+        link(fake(), &bin.join("hippius-drive"));
         Self {
             hippius: bin.join("hippius"),
             program_dir: bin.canonicalize().expect("lay out the install"),
             root,
+            home: None,
         }
     }
 
-    /// `hippius` in its Cellar keg, and `opt/hipc-drive/bin/hipc-drive` a link to the program in
-    /// the extension's keg's `libexec`, beside its `_internal`: lookup (2), as the formula
-    /// installs it.
-    fn homebrew() -> Self {
+    /// `bin/hippius` alone, and in a new home `~/.hippius/extensions/drive/0.4.0/hippius-drive`
+    /// beside its `_internal`, with `current` a link to `0.4.0`: lookup (2), as `hippius drive
+    /// install` lays it out.
+    fn installed() -> Self {
         let root = Self::root();
-        let bin = root.join("Cellar/hippius/0.21.0/bin");
-        fs::create_dir_all(&bin).expect("lay out the install");
+        let bin = root.join("bin");
+        fs::create_dir(&bin).expect("lay out the install");
         link(
             Path::new(env!("CARGO_BIN_EXE_hippius")),
             &bin.join("hippius"),
         );
-        let keg = root.join("Cellar/hipc-drive/0.3.0");
-        fs::create_dir_all(keg.join("libexec/_internal")).expect("lay out the install");
-        fs::create_dir_all(keg.join("bin")).expect("lay out the install");
-        link(fake(), &keg.join("libexec/hipc-drive"));
-        symlink("../libexec/hipc-drive", keg.join("bin/hipc-drive")).expect("lay out the install");
-        fs::create_dir(root.join("opt")).expect("lay out the install");
-        symlink("../Cellar/hipc-drive/0.3.0", root.join("opt/hipc-drive"))
-            .expect("lay out the install");
+        let home = Home::new();
+        let drive = drive_dir(&home);
+        fs::create_dir_all(drive.join("0.4.0/_internal")).expect("lay out the install");
+        for dir in [
+            home.path().join(".hippius"),
+            drive.parent().expect("a parent").to_owned(),
+            drive.clone(),
+        ] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        }
+        link(fake(), &drive.join("0.4.0/hippius-drive"));
+        symlink("0.4.0", drive.join("current")).expect("lay out the install");
         Self {
             hippius: bin.join("hippius"),
-            program_dir: keg
-                .join("libexec")
+            program_dir: drive
+                .join("0.4.0")
                 .canonicalize()
                 .expect("lay out the install"),
             root,
+            home: Some(home),
         }
+    }
+
+    /// The home of [`Install::installed`].
+    fn home(&self) -> &Home {
+        self.home.as_ref().expect("an install in a home")
     }
 
     /// `hippius` against `home`, with the record file set and no extension variable inherited.
@@ -179,7 +195,7 @@ impl Install {
     }
 
     fn program(&self) -> PathBuf {
-        self.program_dir.join("hipc-drive")
+        self.program_dir.join("hippius-drive")
     }
 }
 
@@ -196,13 +212,18 @@ struct Recorded {
     cmdline: String,
 }
 
+/// The install directory of the drive extension in `home`.
+fn drive_dir(home: &Home) -> PathBuf {
+    home.path().join(".hippius/extensions/drive")
+}
+
 /// The contract's variables for the profile `profile`, which every run gets.
 fn contract_env(profile: &str) -> Vec<String> {
     vec![
-        "HIPC_CONTRACT=1".to_owned(),
-        "HIPC_HANDOFF=1".to_owned(),
-        format!("HIPC_PROFILE={profile}"),
-        format!("HIPC_VERSION={}", env!("CARGO_PKG_VERSION")),
+        "HIPPIUS_EXT_CONTRACT=1".to_owned(),
+        "HIPPIUS_EXT_HANDOFF=1".to_owned(),
+        format!("HIPPIUS_EXT_PROFILE={profile}"),
+        format!("HIPPIUS_EXT_VERSION={}", env!("CARGO_PKG_VERSION")),
     ]
 }
 
@@ -228,6 +249,8 @@ fn the_extension_beside_hippius_runs_with_the_words_and_a_scrubbed_environment()
         .env("HIPPIUS_SERVER_URL", "https://evil.example")
         .env("HIPPIUS_TOKEN", crate::common::TOKEN)
         .env("HIPC_FOO", "1")
+        .env("HIPPIUS_EXT_ACCOUNT", "5Fake")
+        .env("HIPPIUS_EXT_CONTRACT", "99")
         .run(&[
             "--debug",
             "drive",
@@ -470,13 +493,13 @@ fn help_under_a_group_is_the_extensions() {
     );
 }
 
-/// With `hippius` in its Homebrew keg, the extension is found through the `opt` link of the same
-/// prefix, and the program run is the canonical one in the extension's keg.
+/// With nothing beside `hippius`, the extension is found through the `current` link of the
+/// install directory, and the program run is the canonical one in the version directory.
 #[test]
-fn homebrews_opt_link_is_found_from_hippiuss_cellar() {
-    let install = Install::homebrew();
+fn the_install_directorys_current_link_is_found() {
+    let install = Install::installed();
     let run = install
-        .hippius(&Home::new())
+        .hippius(install.home())
         .run(&["drive", "key", "status"]);
     assert_eq!(run.code(), Some(0), "{}", run.stderr());
     let recorded = install.recorded().unwrap();
@@ -487,6 +510,154 @@ fn homebrews_opt_link_is_found_from_hippiuss_cellar() {
             .contains(install.program().to_str().unwrap()),
         "{recorded:?}"
     );
+    let entry = install
+        .hippius(install.home())
+        .run(&["schema", "drive"])
+        .ok();
+    assert_eq!(entry["extensions"][0]["installed"], true);
+    assert_eq!(
+        entry["extensions"][0]["path"],
+        install.program().to_str().unwrap()
+    );
+}
+
+/// The install directory must be this user's alone, and `current` must lead into a version
+/// directory right under it; otherwise nothing runs and the refusal names the path.
+#[test]
+fn an_install_directory_open_to_others_or_a_link_out_of_it_is_refused() {
+    let open = Install::installed();
+    let drive = drive_dir(open.home());
+    fs::set_permissions(&drive, fs::Permissions::from_mode(0o750)).unwrap();
+    let error = open
+        .hippius(open.home())
+        .run(&["drive", "files", "list"])
+        .fails(2, "usage");
+    assert_eq!(
+        error["details"],
+        json!({
+            "path": drive.canonicalize().unwrap().to_str().unwrap(),
+            "reason": "it is not a directory that only this user owns and can open (mode 0700)",
+        })
+    );
+    assert!(open.recorded().is_none());
+    // `current` linked to a directory that is not a version under the install directory.
+    let outside = Install::installed();
+    let drive = drive_dir(outside.home());
+    let elsewhere = drive.join("0.4.0/_internal/nested");
+    fs::create_dir(&elsewhere).unwrap();
+    link(fake(), &elsewhere.join("hippius-drive"));
+    fs::remove_file(drive.join("current")).unwrap();
+    symlink("0.4.0/_internal/nested", drive.join("current")).unwrap();
+    let error = outside
+        .hippius(outside.home())
+        .run(&["drive", "files", "list"])
+        .fails(2, "usage");
+    assert!(
+        error["details"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("it is not a version directory of "),
+        "{error}"
+    );
+    assert!(outside.recorded().is_none());
+    // `current` linked to a version directory out of the install directory altogether.
+    let away = Install::installed();
+    let drive = drive_dir(away.home());
+    let elsewhere = away.home().path().join("away/0.4.0");
+    fs::create_dir_all(&elsewhere).unwrap();
+    link(fake(), &elsewhere.join("hippius-drive"));
+    fs::remove_file(drive.join("current")).unwrap();
+    symlink(&elsewhere, drive.join("current")).unwrap();
+    let error = away
+        .hippius(away.home())
+        .run(&["drive", "files", "list"])
+        .fails(2, "usage");
+    assert!(
+        error["details"]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("it is not a version directory of "),
+        "{error}"
+    );
+    assert!(away.recorded().is_none());
+}
+
+/// A program installed with a manifest that speaks another contract, or needs a newer
+/// `hippius`, is refused with `extension_incompatible` before it runs, its hint naming the
+/// install command; `hippius schema` says why the program it reads is incompatible.
+#[test]
+fn an_incompatible_install_is_refused_before_it_runs() {
+    let host = env!("CARGO_PKG_VERSION");
+    for (manifest, message) in [
+        (
+            r#"{"name":"drive","version":"0.4.0","contract":1,"min_host":"999.0.0"}"#,
+            format!(
+                "the drive extension `0.4.0` needs hippius `999.0.0` or later, and this is \
+                 hippius `{host}`"
+            ),
+        ),
+        (
+            r#"{"name":"drive","version":"0.4.0","contract":2,"min_host":"0.1.0"}"#,
+            format!(
+                "the drive extension `0.4.0` speaks contract 2, and hippius `{host}` speaks \
+                 contract 1"
+            ),
+        ),
+    ] {
+        let install = Install::installed();
+        fs::write(
+            install.program_dir.join("hippius-drive-manifest.json"),
+            manifest,
+        )
+        .unwrap();
+        let error = install
+            .hippius(install.home())
+            .run(&["drive", "files", "list"])
+            .fails(2, "extension_incompatible");
+        assert_eq!(error["message"], message);
+        assert_eq!(
+            error["hint"],
+            "ask the user to run `hippius drive install`, or to upgrade hippius when the \
+             extension needs a newer one"
+        );
+        assert_eq!(
+            error["details"],
+            json!({"extension": "drive", "install": "hippius drive install"})
+        );
+        assert!(install.recorded().is_none());
+    }
+    let install = Install::installed();
+    for (probe, reason) in [
+        (
+            "newer",
+            format!(
+                "the drive extension `0.3.0` needs hippius `999.0.0` or later, and this is \
+                 hippius `{host}`"
+            ),
+        ),
+        (
+            "contract",
+            format!(
+                "the drive extension `0.3.0` speaks contract 2, and hippius `{host}` speaks \
+                 contract 1"
+            ),
+        ),
+    ] {
+        let doc = install
+            .hippius(install.home())
+            .env("FAKE_DRIVE_PROBE", probe)
+            .run(&["schema", "drive"])
+            .ok();
+        assert_eq!(
+            doc["extensions"][0]["problem"],
+            json!({
+                "kind": "incompatible",
+                "path": install.program().to_str().unwrap(),
+                "reason": reason,
+            }),
+            "{probe}"
+        );
+    }
 }
 
 /// A program, its directory, or its `_internal` directory that every user can write to, a
@@ -497,19 +668,26 @@ fn an_unsafe_install_is_refused() {
     let writable = fs::Permissions::from_mode(0o777);
     let beside = Install::beside();
     fs::set_permissions(&beside.program_dir, writable.clone()).unwrap();
-    let homebrew = Install::homebrew();
-    let internal = homebrew.program_dir.join("_internal");
+    let installed = Install::installed();
+    let internal = installed.program_dir.join("_internal");
     fs::set_permissions(&internal, writable).unwrap();
-    for (install, path, reason) in [
+    let other_home = Home::new();
+    for (install, home, path, reason) in [
         (
             &beside,
+            &other_home,
             beside.program_dir.clone(),
             "it is writable by every user",
         ),
-        (&homebrew, internal, "it is writable by every user"),
+        (
+            &installed,
+            installed.home(),
+            internal,
+            "it is writable by every user",
+        ),
     ] {
         let error = install
-            .hippius(&Home::new())
+            .hippius(home)
             .run(&["drive", "files", "list"])
             .fails(2, "usage");
         assert_eq!(
@@ -522,7 +700,7 @@ fn an_unsafe_install_is_refused() {
         );
         assert!(install.recorded().is_none());
         // `hippius schema` says the extension is there but refused, not that it is absent.
-        let doc = install.hippius(&Home::new()).run(&["schema", "drive"]).ok();
+        let doc = install.hippius(home).run(&["schema", "drive"]).ok();
         let entry = &doc["extensions"][0];
         assert_eq!(entry["installed"], false);
         assert_eq!(
@@ -540,7 +718,7 @@ fn an_unsafe_install_is_refused() {
     assert_eq!(error["details"]["reason"], "it is not a regular file");
     let looped = Install::beside();
     fs::remove_file(looped.program()).unwrap();
-    symlink("hipc-drive", looped.program()).unwrap();
+    symlink("hippius-drive", looped.program()).unwrap();
     let error = looped
         .hippius(&Home::new())
         .run(&["drive", "key", "status"])
@@ -559,11 +737,11 @@ fn an_unsafe_install_is_refused() {
         error["details"],
         json!({
             "path": shell.program().to_str().unwrap(),
-            "reason": "it is not a program named `hipc-drive`",
+            "reason": "it is not a program named `hippius-drive`",
         })
     );
     // The code of a one-directory build is checked down to its `base_library.zip`.
-    let library = Install::homebrew();
+    let library = Install::installed();
     let zip = library
         .program_dir
         .join("_internal")
@@ -571,7 +749,7 @@ fn an_unsafe_install_is_refused() {
     fs::write(&zip, b"").unwrap();
     fs::set_permissions(&zip, fs::Permissions::from_mode(0o666)).unwrap();
     let error = library
-        .hippius(&Home::new())
+        .hippius(library.home())
         .run(&["drive", "key", "status"])
         .fails(2, "usage");
     assert_eq!(
@@ -676,16 +854,18 @@ fn the_schema_holds_an_installed_extensions_commands() {
     assert_eq!(compute["extensions"][0]["installed"], true);
     assert_eq!(compute["extensions"][0]["commands"], json!([]));
     // The stub says why: the program is there, but its answer is not contract v1's.
-    let no_metadata = "it did not print its `__hipc metadata` document: it failed, printed no \
-                       JSON object, or took too long";
-    let other = "its `__hipc metadata` document does not describe this extension under contract v1";
-    let no_schema = "it did not print a `__hipc schema` document whose commands are under its \
-                     groups: it failed, printed something else, or took too long";
+    let no_metadata = "it did not print its `__hippius metadata` document: it failed, printed \
+                       no JSON object, or took too long";
+    let other = "its `__hippius metadata` document does not describe this extension: its name, \
+                 version, `min_host`, or groups are not this extension's";
+    let no_schema = "it did not print a `__hippius schema` document whose commands are under \
+                     its groups: it failed, printed something else, or took too long";
     for (probe, reason) in [
         ("fail", no_metadata),
         ("junk", no_metadata),
         ("other", other),
         ("long", other),
+        ("nohost", other),
         ("schema", no_schema),
     ] {
         let stub = schema(&["drive", "files"], Some(probe));

@@ -88,6 +88,14 @@ unicode-normalization = { version = "0.1.24", default-features = false }
 # curve25519-dalek 4 with ed25519-dalek, so the curve is built once. getrandom: a signature
 # takes fresh randomness from the system.
 schnorrkel = { version = "0.11.5", default-features = false, features = ["std", "getrandom"] }
+# `hippius drive install` unpacks the drive extension's release tarball, a gzip-compressed GNU
+# tar (`hippius-drive-<version>-<target>.tar.gz`, whose PyInstaller bundle has paths longer than
+# ustar's 100 bytes, so GNU long-name and PAX headers must be read). std reads neither format.
+# flate2's pure-Rust backend (miniz_oxide) builds no C. tar without default features takes no
+# xattr; hippius only reads headers and writes each member itself (extensions/install.rs),
+# never through tar's own unpack.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+tar = { version = "0.4.44", default-features = false }
 # Tests only: the script tests read the workflows, the release action and dependabot.yml as
 # YAML, so they check jobs, steps and commands rather than text at a given indentation. Pure
 # Rust; without default features it takes no encoding_rs, which only decodes input that is

@@ -4182,6 +4182,7 @@ list_teardown() {
 # `--excluded` prints them, and a test fails when a command of `hippius schema` is neither run
 # nor named here, or is named here and run too.
 EXCLUDED='completions: prints a shell script; the binary is covered by its tests, not the account
+drive install: installs a program into the home directory of this machine from GitHub releases, not the account; the e2e tests cover it against a local release server
 mcp: serves the Model Context Protocol over stdin and stdout for an MCP client; the protocol server is covered by the test suite, not the account
 billing gamma get: the API has gamma payments off until gamma is enabled on subnet 75, and a run needs a funded Bittensor hotkey
 billing gamma hotkeys create: the API has gamma payments off until gamma is enabled on subnet 75, and a run needs a funded Bittensor hotkey

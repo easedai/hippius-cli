@@ -1,10 +1,10 @@
 //! Where `hippius` finds an extension's program, and whether it is safe to run (contract v1,
 //! amendment E).
 //!
-//! Two places only, both derived from where `hippius` itself is: the directory of its own
-//! executable, and, for a Homebrew install, the formula's `opt` link under the prefix that
-//! holds `hippius`'s own Cellar. No `PATH` scan and no guessed prefix: a program another user,
-//! or a repository's `.envrc`, put on the search path must not receive the token (tenet 8).
+//! Two places only: the directory of `hippius`'s own executable, and the `current` link of
+//! the directory `hippius drive install` installs into, `~/.hippius/extensions/<name>/`. No
+//! `PATH` scan and no guessed prefix: a program another user, or a repository's `.envrc`, put
+//! on the search path must not receive the token (tenet 8).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,48 +12,36 @@ use std::path::{Path, PathBuf};
 use hippius::Result;
 use serde_json::json;
 
-/// The canonical path of `binary`, checked safe to run, or `None` when neither place holds
-/// it. The caller runs that exact path, never the name.
+use super::Extension;
+
+/// The canonical path of `extension`'s program, checked safe to run, or `None` when neither
+/// place holds it. The caller runs that exact path, never the name.
 ///
 /// # Errors
 ///
 /// `usage` when a place holds it but it is not safe to run ([`unsafe_program`]).
-pub(crate) fn find(binary: &str) -> Result<Option<PathBuf>> {
-    // The canonical path, so a symlink to `hippius` (Homebrew's `bin/hippius`) is read as the
-    // Cellar path the Homebrew place is derived from.
+pub(crate) fn find(extension: &Extension) -> Result<Option<PathBuf>> {
+    // The canonical path, so a symlink to `hippius` is read as the program it points at.
     let exe = std::env::current_exe().and_then(fs::canonicalize).ok();
-    let places = exe
-        .as_deref()
-        .map_or_else(Vec::new, |exe| places(exe, binary));
+    // An install directory that is not a directory (no `~/.hippius`, or a file there) holds
+    // no extension.
+    let home = super::install_dir(extension).filter(|home| home.is_dir());
+    let places = places(exe.as_deref(), home.as_deref(), extension.binary);
     let hippius_owner = exe.as_deref().and_then(owner);
     for place in places {
         if let Some(program) = canonical_if_present(&place)? {
-            return checked(&place, program, binary, hippius_owner).map(Some);
+            return checked(&place, program, extension, hippius_owner).map(Some);
         }
     }
     Ok(None)
 }
 
-/// Where `binary` is looked for, in order, given `exe`, the canonical path of `hippius`.
-pub(crate) fn places(exe: &Path, binary: &str) -> Vec<PathBuf> {
-    let beside = exe.parent().map(|dir| dir.join(binary));
-    let brew =
-        homebrew_prefix(exe).map(|prefix| prefix.join("opt").join(binary).join("bin").join(binary));
-    beside.into_iter().chain(brew).collect()
-}
-
-/// The Homebrew prefix of `exe` when it is `<prefix>/Cellar/hippius/<version>/bin/hippius`, the
-/// path Homebrew installs the `hippius` formula's program at.
-fn homebrew_prefix(exe: &Path) -> Option<&Path> {
-    let bin = exe.parent()?;
-    let formula = bin.parent()?.parent()?;
-    let cellar = formula.parent()?;
-    let named = |path: &Path, name: &str| path.file_name().is_some_and(|found| found == name);
-    let in_cellar = named(exe, "hippius")
-        && named(bin, "bin")
-        && named(formula, "hippius")
-        && named(cellar, "Cellar");
-    in_cellar.then(|| cellar.parent()).flatten()
+/// Where `binary` is looked for, in order, given `exe`, the canonical path of `hippius`, and
+/// `home`, the extension's install directory: beside `hippius`, then `home`'s `current` link.
+pub(crate) fn places(exe: Option<&Path>, home: Option<&Path>, binary: &str) -> Vec<PathBuf> {
+    let beside = exe.and_then(Path::parent).map(|dir| dir.join(binary));
+    let installed = home.map(|home| home.join("current").join(binary));
+    beside.into_iter().chain(installed).collect()
 }
 
 /// Checks `program`, a path [`find`] returned for `binary`, again, right before it runs: it
@@ -63,7 +51,7 @@ fn homebrew_prefix(exe: &Path) -> Option<&Path> {
 /// # Errors
 ///
 /// `usage` when it is no longer safe to run ([`unsafe_program`]).
-pub(crate) fn recheck(program: &Path, binary: &str) -> Result<()> {
+pub(crate) fn recheck(program: &Path, extension: &Extension) -> Result<()> {
     let hippius_owner = std::env::current_exe()
         .and_then(fs::canonicalize)
         .ok()
@@ -71,7 +59,7 @@ pub(crate) fn recheck(program: &Path, binary: &str) -> Result<()> {
         .and_then(owner);
     match canonical_if_present(program)? {
         Some(canonical) if canonical == program => {
-            checked(program, canonical, binary, hippius_owner).map(drop)
+            checked(program, canonical, extension, hippius_owner).map(drop)
         }
         _ => Err(unsafe_program(program, "it changed since hippius found it")),
     }
@@ -82,8 +70,8 @@ pub(crate) fn recheck(program: &Path, binary: &str) -> Result<()> {
 pub(crate) fn unsafe_program(path: &Path, reason: &str) -> hippius::Error {
     hippius::Error::usage(
         format!("`{}` is not safe to run: {reason}", path.display()),
-        "ask the user to reinstall the extension (`brew reinstall thenervelab/tap/hipc-drive`), \
-         or to make it and its directory writable only by their owner",
+        "ask the user to reinstall the extension (`hippius drive install`), or to make it and \
+         its directory writable only by their owner",
     )
     .with_details(json!({
         "path": path.display().to_string(),
@@ -104,7 +92,7 @@ pub(crate) enum Kind {
 /// safe for a process of `euid` to run or load code from, or `None`. Its owner must be that
 /// user, root, or the owner of `hippius`'s own executable (`hippius_owner`: a Homebrew prefix often
 /// belongs to another user than the one who runs it), and it must not be writable by every
-/// user. A group-writable one is accepted, since Homebrew makes its prefix group-writable.
+/// user. A group-writable one is accepted, since a package manager's prefix often is.
 pub(crate) fn unsafe_reason(
     stat: Option<(u32, u32)>,
     kind: Kind,
@@ -136,22 +124,25 @@ fn owner(path: &Path) -> Option<u32> {
     fs::metadata(path).ok().map(|metadata| metadata.uid())
 }
 
-/// `program`, the canonical path of `place`, when it is named `binary` and it, its
-/// directory, the directory `place` itself is in, and the `_internal` directory a
-/// one-directory build loads its code from beside it (with that build's
-/// `base_library.zip`), are safe to run ([`unsafe_reason`]).
+/// `program`, the canonical path of `place`, when it is named after `extension`'s program and
+/// it, its directory, the directory `place` itself is in, and the `_internal` directory a
+/// one-directory build loads its code from beside it (with that build's `base_library.zip`),
+/// are safe to run ([`unsafe_reason`]); and, when it is in the install directory or `place` is
+/// there ([`super::install_dir`]), it is in a version directory right under it, and that directory
+/// is open to this user only ([`installed_reason`]).
 ///
 /// The name keeps a link beside `hippius` from pointing at another program that passes the
-/// owner check, such as `/bin/sh` (Homebrew's `bin/hipc-drive -> ../libexec/hipc-drive`
-/// keeps it); the link's own directory keeps a link someone else put there from running.
+/// owner check, such as `/bin/sh`; the link's own directory keeps a link someone else put
+/// there from running.
 #[cfg(unix)]
 fn checked(
     place: &Path,
     program: PathBuf,
-    binary: &str,
+    extension: &Extension,
     hippius_owner: Option<u32>,
 ) -> Result<PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
+    let binary = extension.binary;
     if program.file_name().is_none_or(|name| name != binary) {
         return Err(unsafe_program(
             place,
@@ -160,6 +151,23 @@ fn checked(
     }
     let euid = rustix::process::geteuid().as_raw();
     let dir = program.parent().map(Path::to_path_buf).unwrap_or_default();
+    let install_dir = super::install_dir(extension);
+    let home = install_dir
+        .as_deref()
+        .map(canonical_if_present)
+        .transpose()?
+        .flatten();
+    // The install directory's `current` must lead into it, to a version directory; any
+    // program that resolves into it is held to the same rule.
+    let from_home = install_dir.is_some_and(|install_dir| place.starts_with(install_dir));
+    if let Some(home) = home.filter(|home| from_home || program.starts_with(home)) {
+        let stat = fs::metadata(&home)
+            .ok()
+            .map(|metadata| (metadata.uid(), metadata.mode()));
+        if let Some((path, reason)) = installed_reason(&home, &dir, stat, euid) {
+            return Err(unsafe_program(&path, &reason));
+        }
+    }
     // A place always has a parent: it is a directory joined with the program's name.
     let place_dir = place
         .parent()
@@ -192,6 +200,45 @@ fn checked(
     Ok(program)
 }
 
+/// Why a program in `dir`, inside `home`, the canonical install directory whose owner and mode
+/// bits are `stat`, is not one `hippius drive install` put there, as the path to name and the
+/// reason; or `None`. `dir` must be a version directory (`0.4.0`) right under `home`, which
+/// the `current` link may point to and nothing else may, and `home` must belong to this user
+/// and be open to no one else, since whoever can write there chooses the program.
+pub(crate) fn installed_reason(
+    home: &Path,
+    dir: &Path,
+    stat: Option<(u32, u32)>,
+    euid: u32,
+) -> Option<(PathBuf, String)> {
+    let in_version_dir = dir.parent() == Some(home)
+        && dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(super::install::parse_version)
+            .is_some();
+    if !in_version_dir {
+        return Some((
+            dir.to_path_buf(),
+            format!(
+                "it is not a version directory of `{}`, where `hippius drive install` puts \
+                 the extension",
+                home.display()
+            ),
+        ));
+    }
+    let Some((owner, mode)) = stat else {
+        return Some((home.to_path_buf(), "it cannot be read".to_owned()));
+    };
+    if owner != euid || mode & 0o077 != 0 {
+        return Some((
+            home.to_path_buf(),
+            "it is not a directory that only this user owns and can open (mode 0700)".to_owned(),
+        ));
+    }
+    None
+}
+
 /// The canonical path of `path`, or `None` when nothing is there; any other failure to
 /// resolve it (a symlink loop, a directory that cannot be read) is a refusal, not an absence.
 fn canonical_if_present(path: &Path) -> Result<Option<PathBuf>> {
@@ -213,7 +260,7 @@ fn owner(_: &Path) -> Option<u32> {
 /// No release of `hippius` for another system runs an extension (tenet 13 ships no such
 /// binary), so a program found there is refused rather than run unchecked.
 #[cfg(not(unix))]
-fn checked(_: &Path, program: PathBuf, _: &str, _: Option<u32>) -> Result<PathBuf> {
+fn checked(_: &Path, program: PathBuf, _: &Extension, _: Option<u32>) -> Result<PathBuf> {
     Err(unsafe_program(
         &program,
         "hippius runs extensions only on Linux and macOS",
@@ -262,47 +309,88 @@ mod tests {
         );
     }
 
-    /// Beside `hippius` first; then the `opt` link of the prefix, only when `hippius` is the
-    /// program of a Cellar keg, whatever its version.
+    /// Beside `hippius` first; then the `current` link of the install directory. Either may
+    /// be unknown.
     #[test]
-    fn the_places_are_beside_hippius_and_the_homebrew_opt_link() {
-        let at = |exe: &str| places(Path::new(exe), "hipc-drive");
+    fn the_places_are_beside_hippius_and_the_install_directory() {
+        let at = |exe: Option<&str>, home: Option<&str>| {
+            places(exe.map(Path::new), home.map(Path::new), "hippius-drive")
+        };
         assert_eq!(
-            at("/opt/homebrew/Cellar/hippius/0.21.0/bin/hippius"),
+            at(
+                Some("/home/u/.local/bin/hippius"),
+                Some("/home/u/.hippius/extensions/drive")
+            ),
             [
-                PathBuf::from("/opt/homebrew/Cellar/hippius/0.21.0/bin/hipc-drive"),
-                PathBuf::from("/opt/homebrew/opt/hipc-drive/bin/hipc-drive"),
+                PathBuf::from("/home/u/.local/bin/hippius-drive"),
+                PathBuf::from("/home/u/.hippius/extensions/drive/current/hippius-drive"),
             ]
         );
         assert_eq!(
-            at("/home/linuxbrew/.linuxbrew/Cellar/hippius/1.0.0_1/bin/hippius")[1],
-            PathBuf::from("/home/linuxbrew/.linuxbrew/opt/hipc-drive/bin/hipc-drive")
+            at(None, Some("/h/.hippius/extensions/drive")),
+            [PathBuf::from(
+                "/h/.hippius/extensions/drive/current/hippius-drive"
+            )]
         );
-        for exe in [
-            "/home/u/.local/bin/hippius",
-            "/opt/homebrew/Cellar/hippius/0.21.0/bin/hippius-old",
-            "/opt/homebrew/Cellar/hippius/0.21.0/libexec/hippius",
-            "/opt/homebrew/Cellar/other/0.21.0/bin/hippius",
-            "/opt/homebrew/Kegs/hippius/0.21.0/bin/hippius",
-            "/bin/hippius",
+        assert_eq!(at(Some("/"), None), [] as [PathBuf; 0]);
+    }
+
+    /// A program in the install directory must sit in a version directory right under it,
+    /// and the directory must be this user's and open to no one else.
+    #[test]
+    fn an_installed_program_is_in_a_version_directory_of_a_private_home() {
+        let home = Path::new("/h/.hippius/extensions/drive");
+        let euid = 1000;
+        let private = Some((1000, 0o040_700));
+        let version = home.join("0.4.0");
+        assert_eq!(installed_reason(home, &version, private, euid), None);
+        for dir in [
+            home.to_path_buf(),
+            home.join("current"),
+            home.join("0.4"),
+            home.join("0.4.0/sub"),
+            PathBuf::from("/elsewhere/0.4.0"),
         ] {
-            assert_eq!(at(exe).len(), 1, "{exe}");
+            let (path, reason) = installed_reason(home, &dir, private, euid).unwrap();
+            assert_eq!(path, dir);
+            assert!(
+                reason.starts_with("it is not a version directory of "),
+                "{reason}"
+            );
         }
-        assert_eq!(at("/"), [] as [PathBuf; 0]);
+        for stat in [
+            Some((1000, 0o040_750)),
+            Some((1000, 0o040_701)),
+            Some((0, 0o040_700)),
+        ] {
+            let (path, reason) = installed_reason(home, &version, stat, euid).unwrap();
+            assert_eq!(path, home);
+            assert_eq!(
+                reason,
+                "it is not a directory that only this user owns and can open (mode 0700)"
+            );
+        }
+        assert_eq!(
+            installed_reason(home, &version, None, euid).map(|(_, reason)| reason),
+            Some("it cannot be read".to_owned())
+        );
     }
 
     /// The refusal names the path and the reason in its details, not only in the message.
     #[test]
     fn an_unsafe_program_is_a_usage_error_with_the_path_and_reason() {
-        let error = unsafe_program(Path::new("/x/hipc-drive"), "it is writable by every user");
+        let error = unsafe_program(
+            Path::new("/x/hippius-drive"),
+            "it is writable by every user",
+        );
         assert_eq!(error.code(), hippius::Code::Usage);
         assert_eq!(
             error.message(),
-            "`/x/hipc-drive` is not safe to run: it is writable by every user"
+            "`/x/hippius-drive` is not safe to run: it is writable by every user"
         );
         assert_eq!(
             error.details(),
-            Some(&json!({"path": "/x/hipc-drive", "reason": "it is writable by every user"}))
+            Some(&json!({"path": "/x/hippius-drive", "reason": "it is writable by every user"}))
         );
     }
 
@@ -310,17 +398,18 @@ mod tests {
     /// before it would run.
     #[test]
     fn a_program_that_changed_since_the_lookup_is_refused() {
-        let error = recheck(Path::new("/nonexistent/hipc-drive"), "hipc-drive").unwrap_err();
+        let drive = &super::super::EXTENSIONS[0];
+        let error = recheck(Path::new("/nonexistent/hippius-drive"), drive).unwrap_err();
         assert_eq!(error.code(), hippius::Code::Usage);
         assert_eq!(
             error.details(),
             Some(&json!({
-                "path": "/nonexistent/hipc-drive",
+                "path": "/nonexistent/hippius-drive",
                 "reason": "it changed since hippius found it",
             }))
         );
         // `/bin/../bin/sh` resolves to another path than itself.
-        let error = recheck(Path::new("/bin/../bin/sh"), "sh").unwrap_err();
+        let error = recheck(Path::new("/bin/../bin/sh"), drive).unwrap_err();
         assert_eq!(
             error.details().unwrap()["reason"],
             "it changed since hippius found it"
@@ -346,9 +435,15 @@ mod tests {
         assert!(reason.starts_with("it cannot be resolved: "), "{reason}");
     }
 
-    /// The unit test binary has no extension beside it and is not in a Cellar.
+    /// The unit test binary has no extension beside it, and no install directory holds one
+    /// named so.
     #[test]
     fn no_extension_is_found_beside_the_test_binary() {
-        assert!(find("hipc-drive-absent").unwrap().is_none());
+        let absent = Extension {
+            name: "absent-extension-for-a-test",
+            binary: "hippius-absent",
+            ..super::super::EXTENSIONS[0]
+        };
+        assert!(find(&absent).unwrap().is_none());
     }
 }

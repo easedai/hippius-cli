@@ -203,6 +203,15 @@ pub(super) fn of_drive(path: &[&str]) -> Option<Spec> {
         ["plans"] | ["subscription", "get" | "checkout" | "history"] => Some(READ_ONLY),
         ["subscription", "subscribe" | "change"] => Some(SPEND),
         ["subscription", "cancel"] => Some(UNDO),
+        // Installs a program `hippius` then runs with the drive token, so it is always confirmed.
+        // A repeat installs the latest release again, or the same one.
+        ["install"] => Some(Spec {
+            refused_when: Some(
+                "this machine has no release of the extension: it is not Linux on x86-64 or \
+                 ARM64 with glibc 2.35 or later, or macOS on Apple silicon",
+            ),
+            ..UNDO
+        }),
         _ => None,
     }
 }

@@ -1,5 +1,5 @@
 //! What an installed extension says about itself, for `hippius schema` (contract v1, amendments
-//! F and G): its `__hipc metadata` and `__hipc schema` documents.
+//! F and G): its `__hippius metadata` and `__hippius schema` documents.
 //!
 //! Each is read from a child started with no input, the scrubbed environment and no token, a
 //! cap on what it may print, and a deadline after which it is killed: `hippius schema` touches no
@@ -19,7 +19,8 @@ use super::Extension;
 /// The longest `version` an extension may report; a longer one leaves the stub.
 const MAX_VERSION_CHARS: usize = 64;
 
-/// How long an extension has to answer `__hipc metadata` and `__hipc schema`, both together.
+/// How long an extension has to answer `__hippius metadata` and `__hippius schema`, both
+/// together.
 const DEADLINE: Duration = Duration::from_secs(10);
 
 /// The most an extension's document may hold.
@@ -28,50 +29,79 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 /// How often a child that closed its output is checked for its exit.
 const EXIT_POLL: Duration = Duration::from_millis(10);
 
-/// Why an installed extension's `__hipc metadata` gives no entry: it printed no JSON object
+/// Why an installed extension's `__hippius metadata` gives no entry: it printed no JSON object
 /// by the deadline, exit 0, within the cap.
-const NO_METADATA: &str = "it did not print its `__hipc metadata` document: it failed, \
+const NO_METADATA: &str = "it did not print its `__hippius metadata` document: it failed, \
      printed no JSON object, or took too long";
 
-/// Why an installed extension's metadata gives no entry: it is another extension's, another
-/// contract's, or names a group the extension does not serve.
-const OTHER_METADATA: &str =
-    "its `__hipc metadata` document does not describe this extension under contract v1";
+/// Why an installed extension's metadata gives no entry: it is another extension's, has no
+/// version or `min_host` of the form `X.Y.Z`, or names a group the extension does not serve.
+const OTHER_METADATA: &str = "its `__hippius metadata` document does not describe this \
+     extension: its name, version, `min_host`, or groups are not this extension's";
 
-/// Why an installed extension's `__hipc schema` gives no entry.
-const NO_SCHEMA: &str = "it did not print a `__hipc schema` document whose commands \
+/// Why an installed extension's `__hippius schema` gives no entry.
+const NO_SCHEMA: &str = "it did not print a `__hippius schema` document whose commands \
      are under its groups: it failed, printed something else, or took too long";
+
+/// Why an installed extension gives no entry: `kind` is `broken` when it does not answer as
+/// contract v1 says, and `incompatible` when it does but speaks another contract or needs a
+/// newer `hippius` ([`super::incompatibility`]); `reason` says which.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Problem {
+    pub(crate) kind: &'static str,
+    pub(crate) reason: String,
+}
+
+impl Problem {
+    fn broken(reason: &str) -> Self {
+        Self {
+            kind: "broken",
+            reason: reason.to_owned(),
+        }
+    }
+}
 
 /// The fields of an installed extension's `hippius schema` entry: `installed`, `path`,
 /// `version`, `contract`, and `commands`, the extension's commands under `within` (a path
 /// below its parent, such as `["files"]`; `None` reads no command), or, when it does not
-/// answer as contract v1 says, why not.
+/// answer as contract v1 says or cannot run with this `hippius`, why not.
 pub(crate) fn describe(
     extension: &Extension,
     program: &Path,
     within: Option<&[String]>,
-) -> Result<Map<String, Value>, &'static str> {
+) -> Result<Map<String, Value>, Problem> {
     // One deadline for both documents, so `hippius schema` waits at most that long in all.
     let until = Instant::now() + DEADLINE;
-    let metadata = document(program, "metadata", until).ok_or(NO_METADATA)?;
+    let metadata =
+        document(program, "metadata", until).ok_or_else(|| Problem::broken(NO_METADATA))?;
     let groups: Vec<&str> = extension.groups.iter().map(|(group, _)| *group).collect();
+    let version = metadata["version"]
+        .as_str()
+        .filter(|version| version.chars().count() <= MAX_VERSION_CHARS);
+    let min_host = metadata["min_host"]
+        .as_str()
+        .filter(|min_host| super::install::parse_version(min_host).is_some());
     let speaks = metadata["name"] == extension.name
-        && metadata["contract"] == super::CONTRACT
-        && metadata["version"]
-            .as_str()
-            .is_some_and(|version| version.chars().count() <= MAX_VERSION_CHARS)
         && metadata["groups"].as_array().is_some_and(|served| {
             served
                 .iter()
                 .all(|group| group.as_str().is_some_and(|group| groups.contains(&group)))
         });
-    if !speaks {
-        return Err(OTHER_METADATA);
+    let (Some(version), Some(min_host), true) = (version, min_host, speaks) else {
+        return Err(Problem::broken(OTHER_METADATA));
+    };
+    if let Some(reason) =
+        super::incompatibility(extension, version, &metadata["contract"], min_host)
+    {
+        return Err(Problem {
+            kind: "incompatible",
+            reason,
+        });
     }
     let commands = match within {
         Some(within) => document(program, "schema", until)
             .and_then(|schema| commands(&schema, &groups, within))
-            .ok_or(NO_SCHEMA)?,
+            .ok_or_else(|| Problem::broken(NO_SCHEMA))?,
         None => Vec::new(),
     };
     let fields = json!({
@@ -84,7 +114,7 @@ pub(crate) fn describe(
     Ok(fields.as_object().cloned().unwrap_or_default())
 }
 
-/// The commands of `schema`, an extension's `__hipc schema` document, whose path starts with
+/// The commands of `schema`, an extension's `__hippius schema` document, whose path starts with
 /// `within`, or `None` when one of them has no path or a path outside `groups`.
 fn commands(schema: &Value, groups: &[&str], within: &[String]) -> Option<Vec<Value>> {
     let all = schema["commands"].as_array()?;
@@ -105,13 +135,13 @@ fn commands(schema: &Value, groups: &[&str], within: &[String]) -> Option<Vec<Va
     Some(kept)
 }
 
-/// The JSON object `program __hipc <name>` prints by `until`, or `None`.
+/// The JSON object `program __hippius <name>` prints by `until`, or `None`.
 fn document(program: &Path, name: &str, until: Instant) -> Option<Value> {
     let left = until.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return None;
     }
-    let bytes = capture(program, &["__hipc", name], left, MAX_BYTES)?;
+    let bytes = capture(program, &["__hippius", name], left, MAX_BYTES)?;
     serde_json::from_slice::<Value>(&bytes)
         .ok()
         .filter(Value::is_object)
@@ -119,8 +149,8 @@ fn document(program: &Path, name: &str, until: Instant) -> Option<Value> {
 
 /// What `program args` prints on stdout when it exits 0 within `deadline` and prints at most
 /// `max` bytes, else `None`. Its stdin is empty, its stderr is dropped, and its environment
-/// has no `HIPPIUS_*` or `HIPC_*` variable ([`super::scrubbed`]); a child past the deadline or
-/// the cap is killed.
+/// has no `HIPPIUS_*` variable ([`super::scrubbed`]); a child past the deadline or the cap is
+/// killed.
 pub(crate) fn capture(
     program: &Path,
     args: &[&str],
@@ -185,7 +215,7 @@ mod tests {
         assert_eq!(run("printf hi; exec >&-; sleep 5", short, 2), None);
         assert!(started.elapsed() < Duration::from_secs(4));
         assert_eq!(
-            capture(Path::new("/nonexistent/hipc-drive"), &[], long, 2),
+            capture(Path::new("/nonexistent/hippius-drive"), &[], long, 2),
             None
         );
     }

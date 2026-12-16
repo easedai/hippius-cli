@@ -1,6 +1,6 @@
 # hippius for agents
 
-`hippius` runs the Hippius control plane from a shell: accounts and projects, billing, S3 buckets and tokens, Drive plans, Hub, compute (VMs, App Engine, Kubernetes, databases, runners), confidential sandboxes (`hippius sandbox --help`), CDN, Authoritative DNS (`hippius dns --help`), the private network, and support. Apart from sandbox files (`hippius sandbox cp`) and support attachments, it moves no storage data: S3 objects go through the AWS CLI or rclone with the profile `hippius s3 configure` writes, Hub models and images go through stock `huggingface_hub` (`hf`), `docker`, or `oras`, and Drive files through the drive extension, `hipc-drive` ([Drive files](agents/drive.md)).
+`hippius` runs the Hippius control plane from a shell: accounts and projects, billing, S3 buckets and tokens, Drive plans, Hub, compute (VMs, App Engine, Kubernetes, databases, runners), confidential sandboxes (`hippius sandbox --help`), CDN, Authoritative DNS (`hippius dns --help`), the private network, and support. Apart from sandbox files (`hippius sandbox cp`) and support attachments, it moves no storage data: S3 objects go through the AWS CLI or rclone with the profile `hippius s3 configure` writes, Hub models and images go through stock `huggingface_hub` (`hf`), `docker`, or `oras`, and Drive files through the drive extension, `hippius-drive`, which `hippius drive install` installs ([Drive files](agents/drive.md)).
 
 This page is the whole of what an agent needs to read. Everything about a single command (its flags, arguments, effect, confirmation, and examples) comes from the installed binary, which is always the right version. Look it up there; don't recall it from memory or from a web page.
 
@@ -104,7 +104,7 @@ hippius support tickets list
 - [Accounts, projects, and billing accounts](agents/accounts.md): acting in a shared account or a project, and the `*_scope_unsupported` refusals.
 - [Secrets](agents/secrets.md): S3 and Hub keys, database credentials, and DNS and App Engine secrets.
 - [Hub](agents/hub.md): namespaces, scoped CI keys, stock `huggingface_hub` (`hf`) and `docker` uploads, and the public exposure gate.
-- [Drive files](agents/drive.md): Drive files and keys through the drive extension, `hipc-drive`, which `hippius drive files` runs, and who holds the recovery phrase.
+- [Drive files](agents/drive.md): Drive files and keys through the drive extension, `hippius-drive`, which `hippius drive install` installs and `hippius drive files` runs, and who holds the recovery phrase.
 - [hippius api](agents/api.md): what it sends, what it refuses, and when to use it.
 
 ## For the user's own agent file

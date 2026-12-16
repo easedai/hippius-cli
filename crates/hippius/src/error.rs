@@ -33,9 +33,7 @@ codes! {
     /// What failed, as the `code` field of the JSON error object.
     ///
     /// Tenet 4 lists the full closed set. A variant joins this enum with the first code
-    /// path that produces it, so every variant here can happen today; the one exception is
-    /// `extension_incompatible`, which a first-party extension prints today and `hippius` itself
-    /// will once it runs extensions.
+    /// path that produces it, so every variant here can happen today.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Code {
         /// The invocation is wrong: a flag, an argument, a variable, or a local file it
@@ -180,13 +178,14 @@ impl Code {
                 "extension_missing",
                 2,
                 "the command belongs to a first-party extension that is not installed; the hint \
-                 names the `brew install` that installs it",
+                 names the `hippius drive install` that installs it",
             ),
             Self::ExtensionIncompatible => row(
                 "extension_incompatible",
                 2,
-                "the installed extension and `hippius` do not speak the same contract version; the \
-                 hint names the `brew upgrade` that fixes it",
+                "the installed extension and `hippius` do not speak the same contract version, or \
+                 the extension needs a newer `hippius`; the hint names the `hippius drive install` \
+                 that fixes it",
             ),
             Self::Auth => row(
                 "auth",
@@ -644,6 +643,26 @@ impl Error {
         }))
     }
 
+    /// The installed program of `extension` is one `hippius` cannot run: it speaks another
+    /// contract, or needs a newer `hippius` (`extension_incompatible`, exit 2). `message` says
+    /// which; `install` is the command that installs a release that fits, which the hint and
+    /// the details name.
+    pub fn extension_incompatible(
+        extension: &str,
+        message: impl Into<String>,
+        install: &str,
+    ) -> Self {
+        Self::without_hint(Code::ExtensionIncompatible, message)
+            .with_hint(format!(
+                "ask the user to run `{install}`, or to upgrade hippius when the extension needs \
+                 a newer one"
+            ))
+            .with_details(json!({
+                "extension": extension,
+                "install": install,
+            }))
+    }
+
     /// A failure inside `hippius` (`internal`, exit 1).
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(Failure::Internal, message)
@@ -987,8 +1006,8 @@ mod tests {
     }
 
     /// Each exit-2 code but `usage` and the two extension codes names exactly one flag (tenet
-    /// 4), and its meaning says which; no exit-1 code names one. An extension code's fix is a
-    /// `brew` command, which its meaning names instead.
+    /// 4), and its meaning says which; no exit-1 code names one. An extension code's fix is
+    /// `hippius drive install`, which its meaning names instead.
     #[test]
     fn exit_2_codes_other_than_usage_name_their_flag() {
         for code in Code::ALL {
@@ -999,7 +1018,8 @@ mod tests {
                     let extension =
                         matches!(code, Code::ExtensionMissing | Code::ExtensionIncompatible);
                     assert!(extension, "{}", code.as_str());
-                    assert!(code.meaning().contains("`brew "), "{}", code.as_str());
+                    let install = code.meaning().contains("`hippius drive install`");
+                    assert!(install, "{}", code.as_str());
                 }
                 (_, flag) => assert_eq!(flag, None, "{}", code.as_str()),
             }
@@ -1339,8 +1359,9 @@ mod tests {
     /// a hint to ask the user to install it, and details a program reads, and nothing sent.
     #[test]
     fn extension_missing_names_the_install_command() {
-        let install = "brew install thenervelab/tap/hipc-drive";
-        let error = Error::extension_missing("hippius drive files", "drive", "hipc-drive", install);
+        let install = "hippius drive install";
+        let error =
+            Error::extension_missing("hippius drive files", "drive", "hippius-drive", install);
         assert_eq!(error.code().exit_code(), 2);
         assert_eq!(
             error.to_json(),
@@ -1348,13 +1369,37 @@ mod tests {
                 "code": "extension_missing",
                 "message": "`hippius drive files` needs the drive extension, which is not installed",
                 "request_id": null,
-                "hint": "ask the user to run `brew install thenervelab/tap/hipc-drive`",
+                "hint": "ask the user to run `hippius drive install`",
                 "retryable": false,
                 "side_effects": "none",
                 "http_status": null,
                 "retry_after_ms": null,
-                "details": {"extension": "drive", "binary": "hipc-drive", "install": install},
+                "details": {"extension": "drive", "binary": "hippius-drive", "install": install},
             }})
+        );
+    }
+
+    /// An installed extension `hippius` cannot run says why, with the install command in the
+    /// hint and the details.
+    #[test]
+    fn extension_incompatible_names_the_install_command() {
+        let error = Error::extension_incompatible(
+            "drive",
+            "the drive extension 0.4.0 needs hippius 9.0.0 or later",
+            "hippius drive install",
+        );
+        assert_eq!(error.code(), Code::ExtensionIncompatible);
+        assert_eq!(error.code().exit_code(), 2);
+        assert_eq!(
+            error.hint(),
+            Some(
+                "ask the user to run `hippius drive install`, or to upgrade hippius when the \
+                 extension needs a newer one"
+            )
+        );
+        assert_eq!(
+            error.details(),
+            Some(&json!({"extension": "drive", "install": "hippius drive install"}))
         );
     }
 }

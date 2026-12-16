@@ -37,7 +37,6 @@ pub(crate) fn release_build_action() -> Yaml {
 pub(crate) fn every_workflow() -> Vec<(&'static str, Yaml)> {
     [
         "ci.yml",
-        "drive-formula.yml",
         "release-check.yml",
         "release.yml",
         "scheduled.yml",

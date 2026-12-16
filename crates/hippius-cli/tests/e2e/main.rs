@@ -29,6 +29,7 @@ mod dns;
 mod dns_setup;
 mod drive;
 mod drive_dispatch;
+mod drive_install;
 mod examples;
 mod expose;
 mod file_inputs;

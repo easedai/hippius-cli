@@ -191,6 +191,7 @@
     "ssh",
     "ssh-proxy",
     "convert-to-vm",
+    "install",
     "upload",
     "download",
     "move",
