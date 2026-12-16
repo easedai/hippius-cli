@@ -570,7 +570,7 @@ fn kill_job(
 }
 
 /// The `jobs kill` document of [`JOB_KILL_SH`]'s output line. A job that was no longer running
-/// keeps its own status (`succeeded`, `failed`, or `killed`); a job whose process group outlived
+/// keeps its own status (`succeeded`, `failed`, `killed`, or `lost`); a job whose process group outlived
 /// SIGKILL is an error, since signals were sent and it still runs.
 fn kill_document(line: &str, sandbox_id: &SandboxId, job_id: &SandboxJobId) -> Result<Value> {
     let mut cols = line.split('\t');
@@ -608,9 +608,12 @@ fn still_running(sandbox_id: &SandboxId, job_id: &SandboxJobId) -> Error {
 }
 
 /// A job's status from its recorded exit code, its `killed` marker, and whether its runner lives.
+/// A job that is gone with neither an exit code nor the marker is `lost`: no `jobs kill` stopped
+/// it, and how it ended was not recorded.
 fn job_status(exit_code: Option<i64>, killed: bool, alive: bool) -> &'static str {
     match exit_code {
         None if alive => "running",
+        None if !killed => "lost",
         Some(0) => "succeeded",
         Some(_) if !killed => "failed",
         Some(_) | None => "killed",
@@ -714,7 +717,7 @@ mod tests {
 
         let dead_no_ec =
             parse_job_row("job_5\t46\t0\t\t0\t2026-12-13T10:00:00Z\t0\t0\t{}", "sbx_1").unwrap();
-        assert_eq!(dead_no_ec["status"], json!("killed"));
+        assert_eq!(dead_no_ec["status"], json!("lost"));
 
         assert!(parse_job_row("too\tfew", "sbx_1").is_err());
         assert!(parse_job_row("job_6\t1\t0\tbad_ec\t0\t\t0\t0\t{}", "sbx_1").is_err());
@@ -741,6 +744,10 @@ mod tests {
         let killed_before = kill_document("42\t1\t\t1", &sbx, &job).unwrap();
         assert_eq!(killed_before["status"], json!("killed"));
         assert_eq!(killed_before["already_exited"], json!(true));
+        // Gone before the kill, with no exit code and no marker.
+        let lost = kill_document("42\t1\t\t0", &sbx, &job).unwrap();
+        assert_eq!(lost["status"], json!("lost"));
+        assert_eq!(lost["already_exited"], json!(true));
 
         let outlived = kill_document("42\t2\t\t1", &sbx, &job).unwrap_err();
         assert_eq!(outlived.code(), hippius::Code::Unavailable);

@@ -8,6 +8,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `hippius sandbox jobs list`, `get`, and `kill` report a job that is gone with no exit code recorded and no `jobs kill` as `lost`, a new status, instead of `killed`.
 - Pinned `@hippius/mcp` (`sdk/mcp`) to `hippius` `v0.30.0` release tarball SHA-256 digests, matching the `hippius-mcp` `v0.30.0` tag. Its README makes `uvx --from hippius hippius mcp` the primary setup and marks the Homebrew `hippius` formula as not yet published; the launcher's install hints no longer name `hipc` or that formula.
 
 ## [0.30.0] - 2026-12-15
