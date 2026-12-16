@@ -399,6 +399,8 @@ fn the_signature_follows_the_install_scripts_policy() {
         "{error}"
     );
     assert_eq!(current(&other), None);
+    // Refused before anything was downloaded or written.
+    assert!(!other.path().join(".hippius").exists());
     let rejecting = Tools::new(&other, true);
     let error = installing(&other, &server, &rejecting)
         .env("FAKE_COSIGN_EXIT", "1")
@@ -891,4 +893,22 @@ fn two_installs_at_once_take_turns() {
     assert_eq!(codes, [Some(0), Some(0)]);
     assert_eq!(current(&home), Some(PathBuf::from("0.4.0")));
     assert_eq!(names(&home), ["0.4.0", "current"]);
+}
+
+/// A release an install set aside, then was killed before it put back, is put back by the
+/// next install instead of pruned, so the release `current` names is there again.
+#[test]
+fn a_release_left_aside_by_a_killed_install_is_put_back() {
+    let home = Home::new();
+    let tools = Tools::new(&home, false);
+    let run = installing(&home, &Release::good("0.4.0").serve(), &tools)
+        .run(&["drive", "install", "--yes"]);
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    let drive = drive_dir(&home);
+    fs::rename(drive.join("0.4.0"), drive.join(".0.4.0.replaced-99999"))
+        .expect("lay out the install");
+    let run = installing(&home, &Release::good("0.5.0").serve(), &tools)
+        .run(&["drive", "install", "--yes"]);
+    assert_eq!(run.code(), Some(0), "{}", run.stderr());
+    assert_eq!(names(&home), ["0.4.0", "0.5.0", "current"]);
 }

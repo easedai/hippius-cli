@@ -266,6 +266,7 @@ fn download_and_install(
     target: &str,
     dir: &Path,
 ) -> Result<Printed> {
+    let cosign_found = cosign_ready()?;
     let (base, allowed) = releases();
     let fetch = |version: Option<&str>, asset: &str, max: u64, timeout: Duration| {
         download::fetch(&asset_url(&base, version, asset), &allowed, max, timeout)
@@ -297,7 +298,7 @@ fn download_and_install(
     // download would otherwise mix two releases.
     let tagged = Some(manifest.version.as_str());
     let _lock = lock(dir)?;
-    let signature = verify_signature(dir, &manifest.version, &sums_bytes, |asset| {
+    let signature = verify_signature(cosign_found, dir, &manifest.version, &sums_bytes, |asset| {
         fetch(tagged, asset, MAX_BUNDLE, SMALL_TIMEOUT)
     })?;
     if signature == Signature::Skipped {
@@ -473,15 +474,10 @@ fn cosign_major(banner: &str) -> Option<u64> {
     })
 }
 
-/// Checks the Sigstore bundle of `sums` (fetched with `fetch`) with `cosign` when it is on
-/// `PATH`: the certificate must name the extension's release workflow at the tag `v<version>`.
-/// Without `cosign` the check is skipped, unless `HIPPIUS_INSTALL_REQUIRE_COSIGN` asks for it.
-fn verify_signature(
-    dir: &Path,
-    version: &str,
-    sums: &[u8],
-    fetch: impl Fn(&str) -> Result<Vec<u8>>,
-) -> Result<Signature> {
+/// Whether `cosign` 3 or later is on `PATH` to check the release's signature, before anything
+/// is downloaded or written. Without `cosign` the check is skipped, unless
+/// `HIPPIUS_INSTALL_REQUIRE_COSIGN` asks for it; an older `cosign` is refused.
+fn cosign_ready() -> Result<bool> {
     let required = crate::context::env_os("HIPPIUS_INSTALL_REQUIRE_COSIGN")
         .and_then(|value| value.into_string().ok())
         .is_some_and(|value| turned_on(&value));
@@ -498,7 +494,7 @@ fn verify_signature(
                 "install `cosign` 3 or later, or unset `HIPPIUS_INSTALL_REQUIRE_COSIGN`",
             ));
         }
-        return Ok(Signature::Skipped);
+        return Ok(false);
     };
     let text = format!(
         "{}{}",
@@ -514,6 +510,23 @@ fn verify_signature(
             "upgrade `cosign` to 3 or later",
         ));
     }
+    Ok(true)
+}
+
+/// Checks the Sigstore bundle of `sums` (fetched with `fetch`) with `cosign`, when
+/// [`cosign_ready`] found it: the certificate must name the extension's release workflow at
+/// the tag `v<version>`.
+fn verify_signature(
+    cosign_found: bool,
+    dir: &Path,
+    version: &str,
+    sums: &[u8],
+    fetch: impl Fn(&str) -> Result<Vec<u8>>,
+) -> Result<Signature> {
+    if !cosign_found {
+        return Ok(Signature::Skipped);
+    }
+    let cosign = Path::new("cosign");
     let bundle = fetch(BUNDLE)?;
     let work = private_dir(dir, &format!(".verify-{}", std::process::id()))?;
     let checked = (|| {
@@ -669,6 +682,7 @@ fn place(extension: &Extension, dir: &Path, release: &Release<'_>) -> Result<Pat
             format!("ask the user to remove `{}`", current.display()),
         ));
     }
+    recover(dir);
     let pid = std::process::id();
     let partial = dir.join(format!(".{version}.partial-{pid}"));
     remove_any(&partial)?;
@@ -707,6 +721,24 @@ fn place(extension: &Extension, dir: &Path, release: &Release<'_>) -> Result<Pat
                 _ => drop(remove_any(&current)),
             }
             Err(error)
+        }
+    }
+}
+
+/// Puts back a release an install killed while it was set aside left as `.<version>.replaced-<pid>`
+/// with no `<version>` directory, so `current` finds it again; the caller holds the lock.
+fn recover(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some((version, _)) = name.to_str().and_then(|name| {
+            name.strip_prefix('.')
+                .and_then(|name| name.split_once(".replaced-"))
+        }) else {
+            continue;
+        };
+        let restored = dir.join(version);
+        if parse_version(version).is_some() && fs::symlink_metadata(&restored).is_err() {
+            drop(fs::rename(entry.path(), restored));
         }
     }
 }
@@ -792,11 +824,22 @@ fn prune(dir: &Path, version: &str, previous: Option<&Path>) {
 /// that ignores it), or comes twice; nothing is written through a link; and all of them hold
 /// at most [`MAX_UNPACKED`] bytes in at most [`MAX_MEMBERS`] members.
 fn unpack(bytes: &[u8], top: &str, binary: &str, into: &Path) -> Result<()> {
+    unpack_capped(bytes, top, binary, into, MAX_UNPACKED)
+}
+
+/// [`unpack`], with at most `cap` bytes in the members and at most `cap` plus 1 MiB of
+/// decompressed tarball read at all: the headers, and the long names and PAX records `tar`
+/// reads whole into memory before it yields their member, count too.
+fn unpack_capped(bytes: &[u8], top: &str, binary: &str, into: &Path, cap: u64) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt as _;
     let refused = |why: String| tarball_refused(&why);
     let unreadable = |error: std::io::Error| refused(format!("cannot be read: {error}"));
     at(into, fs::DirBuilder::new().mode(0o755).create(into))?;
-    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    let decompressed = Capped {
+        inner: flate2::read::GzDecoder::new(bytes),
+        left: cap + 1024 * 1024,
+    };
+    let mut archive = tar::Archive::new(decompressed);
     let entries = archive.entries().map_err(unreadable)?;
     let mut links: Vec<PathBuf> = Vec::new();
     let mut total: u64 = 0;
@@ -808,10 +851,10 @@ fn unpack(bytes: &[u8], top: &str, binary: &str, into: &Path) -> Result<()> {
         let mut entry = entry.map_err(unreadable)?;
         // The size as a PAX header gives it, when it does.
         total = total.saturating_add(entry.size());
-        if total > MAX_UNPACKED {
+        if total > cap {
             return Err(refused(format!(
                 "unpacks to more than {} MiB",
-                MAX_UNPACKED / (1024 * 1024)
+                cap / (1024 * 1024)
             )));
         }
         let unpacked = Member {
@@ -835,6 +878,30 @@ fn unpack(bytes: &[u8], top: &str, binary: &str, into: &Path) -> Result<()> {
         return Err(refused(format!("has no executable `{top}/{binary}`")));
     }
     Ok(())
+}
+
+/// A reader that gives at most `left` bytes of `inner`, and then fails when `inner` has more.
+#[derive(Debug)]
+struct Capped<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // One byte past the cap is read, to tell a tarball that ends there from one that does not.
+        let most = usize::try_from(self.left.saturating_add(1)).unwrap_or(usize::MAX);
+        let most = buf.len().min(most);
+        let read = self.inner.read(&mut buf[..most])?;
+        let read_u64 = read as u64;
+        if read_u64 > self.left {
+            return Err(std::io::Error::other(
+                "it decompresses to more than the cap",
+            ));
+        }
+        self.left -= read_u64;
+        Ok(read)
+    }
 }
 
 /// The refusal of a release tarball, for `why`.
@@ -1393,6 +1460,42 @@ mod tests {
         let error = unpack(&bytes, "t", "hippius-drive", &scratch.0.join("into")).unwrap_err();
         let message = error.message();
         assert!(message.contains("unpacks to more than"), "{message}");
+    }
+
+    /// A long name or a PAX record bigger than the cap is refused once the cap is read: `tar`
+    /// reads either whole into memory before it yields its member, so the decompressed bytes
+    /// are capped as they are read, and nothing past the cap is held.
+    #[test]
+    fn an_extension_header_bigger_than_the_cap_is_refused() {
+        let cap = 64 * 1024;
+        let long = format!("t/_internal/{}", "a".repeat(2 * 1024 * 1024));
+        let mut names = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(0);
+        names.append_data(&mut header, &long, &[][..]).unwrap();
+        let mut records = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        records
+            .append_pax_extensions([("comment", long.as_bytes())])
+            .unwrap();
+        records
+            .append_data(&mut header, "t/LICENSE", &[][..])
+            .unwrap();
+        for builder in [names, records] {
+            let bytes = builder.into_inner().unwrap().finish().unwrap();
+            assert!(bytes.len() < cap, "{}", bytes.len());
+            let scratch = Scratch::new("bomb");
+            let into = scratch.0.join("into");
+            let error = unpack_capped(&bytes, "t", "hippius-drive", &into, cap as u64);
+            let why = error.unwrap_err().message().to_owned();
+            assert!(why.contains("decompresses to more than the cap"), "{why}");
+        }
     }
 
     /// `remove_any` removes a directory, a file, or a link, and nothing is no error.
