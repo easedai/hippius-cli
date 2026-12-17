@@ -1044,7 +1044,7 @@ fn stop_sandbox(ctx: &Context<'_>, args: &SandboxStop) -> Result<Printed> {
     let request = Request::to(&sandboxes::SANDBOX_STOP, [&id])
         .listed_by(SANDBOX_LIST_COMMAND)
         .json(&EmptyBody {})
-        .about(format!("pause the persistent sandbox `{id}`"));
+        .about(format!("pause the sandbox `{id}`"));
     let request = match args.idempotency_key.as_deref() {
         Some(key) => request.idempotency_key(key),
         None => request,
@@ -1055,6 +1055,30 @@ fn stop_sandbox(ctx: &Context<'_>, args: &SandboxStop) -> Result<Printed> {
         ),
     };
     map_result(ctx, print_body(ctx, &client, &request, gate))
+        .map_err(|err| not_persistent_stop_error(err, id))
+}
+
+/// Rewords the API's refusal of a stop of a sandbox that is not persistent: only a persistent
+/// sandbox keeps a disk to pause with, so the message says that this one has none. The live API
+/// (2026-12-17) answers 409 `{"error": "sandbox_not_persistent", "code":
+/// "sandbox_not_persistent", "detail": "Only persistent sandboxes can be paused..."}`; the slug
+/// is matched in `error` or `code`, whatever the status that carries it.
+fn not_persistent_stop_error(error: Error, id: &SandboxId) -> Error {
+    let said = error
+        .details()
+        .is_some_and(|details| view_of::<compute::Refusal>(details).is("sandbox_not_persistent"));
+    if !said {
+        return error;
+    }
+    error
+        .with_message(format!(
+            "cannot pause the sandbox `{id}`: it is not persistent, so it has no disk to keep \
+             while paused"
+        ))
+        .with_hint(format!(
+            "end it with `hippius sandbox delete {id} --yes`, or launch a sandbox that can be \
+             paused and resumed with `hippius sandbox create --persistent`"
+        ))
 }
 
 fn start_sandbox(ctx: &Context<'_>, args: &SandboxStart) -> Result<Printed> {
