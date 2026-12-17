@@ -61,15 +61,34 @@ pub(crate) fn report_on_signal(mode: Mode, error: Error) -> Armed {
             .into_iter()
             .filter(|&signal| !is_set(ignored, signal))
             .collect();
-        for &signal in &caught {
-            let number = usize::try_from(signal).expect("SIGINT and SIGTERM are positive");
-            drop(signal_hook::flag::register_usize(signal, &CAUGHT, number));
-        }
-        drop(Signals::new(caught).map(|mut signals| {
-            std::thread::spawn(move || end(signals.forever().next()));
-        }));
+        install(
+            &caught,
+            |signals| {
+                let mut signals = Signals::new(signals)?;
+                std::thread::spawn(move || end(signals.forever().next()));
+                Ok(())
+            },
+            |signal| {
+                let number = usize::try_from(signal).expect("SIGINT and SIGTERM are positive");
+                drop(signal_hook::flag::register_usize(signal, &CAUGHT, number));
+            },
+        );
     });
     Armed
+}
+
+/// Starts the watcher of `signals` (`watch`), then, only once it runs, has the handler record
+/// each one (`record`). A recorded signal with no watcher would end nothing: the guard's drop
+/// would be the only way out, and after it Ctrl-C would do nothing. So when the watcher cannot
+/// be started, nothing is recorded and the signals keep their default action.
+fn install(
+    signals: &[i32],
+    watch: impl FnOnce(&[i32]) -> std::io::Result<()>,
+    mut record: impl FnMut(i32),
+) {
+    if watch(signals).is_ok() {
+        signals.iter().copied().for_each(&mut record);
+    }
 }
 
 /// Clears the armed report when dropped: a signal from then on ends `hippius` printing nothing,
@@ -90,9 +109,8 @@ impl Drop for Armed {
 }
 
 /// When a signal was caught, prints the armed report and dies by the signal, as the watcher
-/// thread would, and does not return; otherwise does nothing. A path that clears or replaces
-/// the report other than by dropping [`Armed`] calls this first, so the report is not lost.
-pub(crate) fn end_if_caught() {
+/// thread would, and does not return; otherwise does nothing.
+fn end_if_caught() {
     let caught = CAUGHT.load(Ordering::SeqCst);
     if caught != 0 {
         end(Some(
@@ -119,7 +137,7 @@ pub(crate) fn take_armed_here() -> Vec<Option<String>> {
 /// Prints the armed failure, if any, and ends `hippius` by `signal`. `None` (the signals were
 /// closed, which nothing does) reads as SIGINT. Only the first thread here prints; another
 /// waits for it to end the run, for up to [`ENDING_WAIT`], then dies without printing.
-fn end(signal: Option<i32>) {
+fn end(signal: Option<i32>) -> ! {
     let signal = signal.unwrap_or(SIGINT);
     // Held until the process ends, so a second thread never prints over the first.
     let ending = lock_within(&ENDING, ENDING_WAIT);
@@ -129,8 +147,7 @@ fn end(signal: Option<i32>) {
             output::failure(mode, &error);
         }
     }
-    die(signal);
-    drop(ending);
+    die(signal)
 }
 
 /// Locks `mutex`, trying again every 10 ms for up to `wait`; `None` if it stays held.
@@ -153,7 +170,7 @@ fn lock_within(mutex: &Mutex<()>, wait: Duration) -> Option<MutexGuard<'_, ()>> 
     clippy::exit,
     reason = "the signal ends the run from whichever thread reaches `end` first"
 )]
-fn die(signal: i32) {
+fn die(signal: i32) -> ! {
     drop(signal_hook::low_level::emulate_default_handler(signal));
     std::process::exit(128 + signal);
 }
@@ -166,7 +183,7 @@ fn die(signal: i32) {
     clippy::exit,
     reason = "the signal ends the run from whichever thread reaches `end` first"
 )]
-fn die(signal: i32) {
+fn die(signal: i32) -> ! {
     std::process::exit(128 + signal);
 }
 
@@ -214,6 +231,24 @@ mod tests {
         assert!(!is_set(mask, SIGTERM));
         assert_eq!(sig_ign("Name:\thippius\n"), None);
         assert_eq!(sig_ign("SigIgn:\tzz\n"), None);
+    }
+
+    #[test]
+    fn signals_are_recorded_only_once_their_watcher_runs() {
+        let mut recorded = Vec::new();
+        install(
+            &[SIGINT, SIGTERM],
+            |_| Ok(()),
+            |signal| recorded.push(signal),
+        );
+        assert_eq!(recorded, [SIGINT, SIGTERM]);
+        let mut recorded = Vec::new();
+        install(
+            &[SIGINT, SIGTERM],
+            |_| Err(std::io::Error::other("no watcher")),
+            |signal| recorded.push(signal),
+        );
+        assert_eq!(recorded, Vec::<i32>::new());
     }
 
     #[test]
