@@ -6,6 +6,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-17
+
+`hippius sandbox create` reports a launch that SIGINT or SIGTERM interrupts, then dies by the signal; the `@hippius/mcp` README and install hint name the Homebrew `hippius` formula again.
+
 ### Changed
 
 - `@hippius/mcp` (`sdk/mcp`): the README gives `brew install thenervelab/tap/hippius` again, now that the tap publishes the `hippius` formula, and the launcher's install hint names it after `pip install -U hippius`.
