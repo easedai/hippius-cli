@@ -1236,11 +1236,7 @@ mod tests {
             .stdin(std::fs::File::open(&archive).unwrap())
             .output()
             .unwrap();
-        assert!(
-            ran.status.success(),
-            "{}",
-            String::from_utf8_lossy(&ran.stderr)
-        );
+        assert!(ran.status.success(), "{ran:?}");
 
         let mode = |path: PathBuf| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
         for (path, want) in files {

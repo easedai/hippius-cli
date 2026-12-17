@@ -628,6 +628,8 @@ fn open_part_file(local_dst: &Path) -> Result<(File, File, String, &std::ffi::Os
 }
 
 fn check_download_target(dst: &Path) -> Result<()> {
+    const HINT: &str =
+        "name a destination directory owned by the current user that no other user can write";
     let text = dst.to_string_lossy();
     if text == "-" {
         return Err(Error::usage(
@@ -657,15 +659,14 @@ fn check_download_target(dst: &Path) -> Result<()> {
         .unwrap_or(dot);
     match std::fs::metadata(parent) {
         Ok(metadata) if metadata.is_dir() => {
-            world_writable_refusal(dst, parent, metadata.permissions().mode())?;
-            if let Err(why) = files::private_dir_refusal(parent, &metadata) {
-                return Err(Error::usage(
-                    why,
-                    "name a destination directory owned by the current user that no other user \
-                     can write",
-                ));
+            // The private check runs either way, so both refusals share the one error below.
+            let private = files::private_dir_refusal(parent, &metadata)
+                .err()
+                .zip(Some(HINT.to_owned()));
+            match world_writable_refusal(dst, parent, metadata.permissions().mode()).or(private) {
+                Some((why, hint)) => Err(Error::usage(why, hint)),
+                None => Ok(()),
             }
-            Ok(())
         }
         _ => Err(Error::usage(
             format!(
@@ -680,13 +681,14 @@ fn check_download_target(dst: &Path) -> Result<()> {
 /// Refuses a download into a directory every user can write, the sticky `/tmp` included, which
 /// [`files::private_dir`] passes: a file copied out of a confidential sandbox does not land
 /// where any local user can list it, or race its name with a file or link of their own.
-fn world_writable_refusal(dst: &Path, parent: &Path, mode: u32) -> Result<()> {
+/// Returns the refusal's message and hint.
+fn world_writable_refusal(dst: &Path, parent: &Path, mode: u32) -> Option<(String, String)> {
     if mode & 0o002 == 0 {
-        return Ok(());
+        return None;
     }
     let name = dst.file_name().unwrap_or_default().to_string_lossy();
     let name = phrase::shell_word(&name);
-    Err(Error::usage(
+    Some((
         format!(
             "the directory {} is writable by every user (mode {:04o}), and `hippius sandbox cp` \
              never downloads a sandbox file into one",
@@ -1204,8 +1206,8 @@ mod tests {
         // A private directory still passes, and a name that needs quoting is quoted in the hint.
         assert!(check_download_target(&dir.join("out.bin")).is_ok());
         let err =
-            world_writable_refusal(Path::new("/tmp/a b"), Path::new("/tmp"), 0o41777).unwrap_err();
-        assert!(err.hint().unwrap().contains("`~/'a b'`"));
+            world_writable_refusal(Path::new("/tmp/a b"), Path::new("/tmp"), 0o41777).unwrap();
+        assert!(err.1.contains("`~/'a b'`"));
 
         drop(std::fs::remove_dir_all(&dir));
     }
