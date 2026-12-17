@@ -6,6 +6,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-17
+
+`hippius hermes` adds CLI commands, SDK routes, and end-to-end pinned TLS 1.3 loopback tunneling for All-in-One confidential Hermes agent instances; `hippius sandbox cp` refuses world-writable download directories.
+
 ### Added
 
 - `hippius hermes` commands for All-in-One confidential Hermes agent instances (`/api/hermes/`): `models`, `list` (`ls`), `launch` (`create`, with `--name`, `--size`/`--flavor`, `--region`, `--model`, `--monthly-cap`, `--daily-cap`, `--backup-every`, `--restore-from`, `--username`, `--sealed`, `--guardian-pubkey`, `--guardian-endpoint`, and `--reveal` or `--secret-file`), `info` (`get`), `start`, `stop`, `reboot`, `delete`, `model`, `rotate-password`, `usage`, `caps` (converting USD amounts to integer micro-USD `round(usd * 1_000_000)` and confirming raises), `backup list [<vm_id>]`, `backup create`, `restore`, and `tunnel <vm_id> [--bind 127.0.0.1:9119] [--allow-lan]` (refusing non-loopback binds unless `--allow-lan` is passed, minting a fresh single-use 30-second WebSocket ticket per connection, waiting for `{"type":"ready"}` with 30-second `{"type":"ping"}` keepalives, and splicing authenticated end-to-end TLS 1.3 directly to `hermes-gate` inside the SEV-SNP CVM).
