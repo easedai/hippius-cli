@@ -1,10 +1,11 @@
 //! What `hippius sandbox create` prints when SIGINT or SIGTERM ends it once the launch may have
 //! been sent (tenet 4): without it, Ctrl-C after the launch left a billed sandbox and printed
-//! nothing, not even its id (#228).
+//! nothing, not even its id (#228). And what a foreground `hippius sandbox exec` prints when one
+//! ends it while the command runs in the sandbox, where the command goes on running (#234).
 //!
-//! `hippius` otherwise installs no signal handler. Here one is installed only once the launch is
-//! about to go out, so an interrupt before then still ends `hippius` the default way, having
-//! sent nothing. After it, the signal prints the failure armed last, its record of what was done
+//! `hippius` otherwise installs no signal handler. Here one is installed only once the launch or
+//! the command is about to go out, so an interrupt before then still ends `hippius` the default
+//! way, having sent nothing. After it, the signal prints the failure armed last, its record of what was done
 //! on stdout included, and then `hippius` dies by that same signal, as the default action would,
 //! so a shell loop or a supervisor sees the interrupt and stops. A signal that was ignored when
 //! `hippius` started (a background job's SIGINT, a `nohup`) stays ignored on Linux, and SIGHUP is
@@ -29,6 +30,8 @@ static WATCH: Once = Once::new();
 /// `error`. A signal ignored when `hippius` started is left ignored on Linux; when the handler cannot be
 /// installed, the signals keep their default action, as before.
 pub(crate) fn report_on_signal(mode: Mode, error: Error) -> Armed {
+    #[cfg(test)]
+    ARMED_HERE.with_borrow_mut(|armed| armed.push(Some(error.message().to_owned())));
     *REPORT.lock().unwrap_or_else(PoisonError::into_inner) = Some((mode, error));
     WATCH.call_once(|| {
         let ignored = ignored_signals();
@@ -52,8 +55,25 @@ pub(crate) struct Armed;
 
 impl Drop for Armed {
     fn drop(&mut self) {
+        #[cfg(test)]
+        ARMED_HERE.with_borrow_mut(|armed| armed.push(None));
         *REPORT.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread armed (the failure's message) and disarmed (`None`), in order. The
+    /// armed report is process-wide, and other tests arm theirs in parallel, so a test reads
+    /// this to see what the command it ran armed, and when.
+    static ARMED_HERE: std::cell::RefCell<Vec<Option<String>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Takes what this thread armed and disarmed since the last call ([`ARMED_HERE`]).
+#[cfg(test)]
+pub(crate) fn take_armed_here() -> Vec<Option<String>> {
+    ARMED_HERE.with_borrow_mut(std::mem::take)
 }
 
 /// Prints the armed failure, if any, and ends `hippius` by `signal`. `None` (the signals were

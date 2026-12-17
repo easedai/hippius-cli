@@ -14,6 +14,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `hippius drive install --dry-run` without `--version` gives `version` `"latest"`, which was `null`.
 
+### Fixed
+
+- `hippius sandbox exec` no longer ends silently when SIGINT (Ctrl-C) or SIGTERM interrupts a foreground command, which the sandbox agent goes on running until it exits or its `--timeout` ends it, so the command seemed cancelled when it was not. While it waits for the command, it prints an `unavailable` error with `side_effects: partial` saying the command may still be running, with `sandbox_id` and `timeout_s` in `details` and a hint naming `hippius sandbox exec <sandbox_id> -- ps -eo pid,etime,args` to find it and `hippius sandbox exec <sandbox_id> -- kill <pid>` to stop it, then dies by the same signal. It sends no kill itself: no agent route that stops a foreground command is confirmed. `--detach`, a dry run, an interrupt before the command is sent, and one after its answer are unchanged. `TENETS.md` tenet 4 names this second signal handler ([#234](https://github.com/thenervelab/hippius-cli/issues/234)).
+
 ## [0.31.1] - 2026-12-17
 
 `hippius sandbox create` reports a launch that SIGINT or SIGTERM interrupts, then dies by the signal; the `@hippius/mcp` README and install hint name the Homebrew `hippius` formula again.
