@@ -38,7 +38,7 @@ hippius --version
 
 - **Accounts, Projects & Billing** — device-code & token login (`hippius auth login`), projects, RBAC teams, credit balances, Stripe / TAO / Gamma / x402 top-ups (`hippius account`, `hippius billing`).
 - **Object Storage (S3) & Hub** — S3-compatible buckets and scoped tokens (`hippius s3`), OCI & model registry namespaces (`hippius hub`).
-- **Confidential Sandboxes (AMD SEV-SNP)** — hardware-attested code execution (`hippius sandbox create`, `exec`, `cp`, `jobs`, `forward`, `--persistent` `stop`/`start`, owner-signed receipts with `verify-receipt`, and lossless `hippius sandbox convert-to-vm`).
+- **Confidential Sandboxes (AMD SEV-SNP)** — hardware-attested code execution (`hippius sandbox create`, `exec`, `cp`, `jobs`, `forward`, `--persistent` `stop`/`start`, owner-signed receipts with `verify-receipt --expected-owner-pk`, and `hippius sandbox convert-to-vm`, which moves `/workspace` and `/home/sandbox` to a new VM).
 - **Confidential VMs & Sealed Self-Custody (`--sealed`)** — AMD SEV-SNP VMs, customer-held Zero-KBS LUKS2 disk keys (`hippius compute seal`, `hippius compute vms create --sealed`, `hippius compute vms unlock`, `hippius compute backups export`), and zero-install OpenSSH (`hippius compute vms ssh`).
 - **Managed Kubernetes, PostgreSQL, App Engine, Runners, CDN/WAF & Authoritative DNS** — `hippius compute kubernetes`, `databases`, `app-engine`, `runners`, `hippius cdn`, `hippius dns`.
 
