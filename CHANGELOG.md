@@ -13,6 +13,12 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `hippius drive install --dry-run` without `--version` gives `version` `"latest"`, which was `null`.
+- **Breaking:** `hippius sandbox cp` refuses a download into a directory every user can write, such as `/tmp` (mode 1777), which it passed before because the sticky bit keeps others from replacing the file. It exits 2 `usage` before any request; the message names the directory and its mode, and the hint names `~/<name>` in the home directory, or `./<name>` when the current directory is the caller's own. A directory that is only group-writable is held to the same rule as before ([#240](https://github.com/thenervelab/hippius-cli/issues/240)).
+
+### Fixed
+
+- `hippius sandbox stop` of a sandbox created without `--persistent` said it "cannot pause the persistent sandbox"; on the API's `sandbox_not_persistent` it now says the sandbox is not persistent, so it has no disk to keep while paused, and the hint names `hippius sandbox delete <id> --yes` and `hippius sandbox create --persistent`. The code and exit status are the API's, as before ([#240](https://github.com/thenervelab/hippius-cli/issues/240)).
+- `hippius sandbox convert-to-vm` restores files on the new VM with the modes they had in the sandbox, less write for group and others: the restore script unpacked the archive under `umask 077`, which GNU tar applies to every member for a user who is not root, so each file arrived 0600 and each new directory 0700 ([#240](https://github.com/thenervelab/hippius-cli/issues/240)).
 
 ## [0.31.1] - 2026-12-17
 

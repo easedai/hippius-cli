@@ -1595,6 +1595,66 @@ fn persistent_sandbox_create_stop_and_start_lifecycle() {
     verify_persistent_sandbox_start(&home, &pk_hex);
 }
 
+/// hippius-cli#240: the API's `sandbox_not_persistent` refusal of a stop says the sandbox is
+/// not persistent and has no disk to keep, whichever field and status carry the slug; any
+/// other refusal keeps the API's words.
+#[test]
+fn stop_of_a_sandbox_that_is_not_persistent_says_it_has_no_disk_to_keep() {
+    let home = Home::new();
+    for (status, body) in [
+        (409, json!({"error": "sandbox_not_persistent"})),
+        (400, json!({"code": "sandbox_not_persistent", "error": "x"})),
+        (400, json!({"detail": "sandbox_not_persistent"})),
+    ] {
+        let server = Server::start(vec![route_of(
+            &sandboxes::SANDBOX_STOP,
+            [&SBX],
+            Reply::json(status, &body.to_string()),
+        )]);
+        let refused = Hippius::against(&home, &server)
+            .run(&["sandbox", "stop", SBX, "--yes"])
+            .fails(
+                1,
+                if status == 409 {
+                    "conflict"
+                } else {
+                    "validation"
+                },
+            );
+        let message = refused["message"].as_str().expect("message");
+        assert_eq!(
+            message,
+            format!(
+                "cannot pause the sandbox `{SBX}`: it is not persistent, so it has no disk to \
+                 keep while paused"
+            ),
+            "{body}"
+        );
+        assert_eq!(
+            refused["hint"],
+            format!(
+                "end it with `hippius sandbox delete {SBX} --yes`, or launch a sandbox that can \
+                 be paused and resumed with `hippius sandbox create --persistent`"
+            )
+        );
+    }
+
+    let server = Server::start(vec![route_of(
+        &sandboxes::SANDBOX_STOP,
+        [&SBX],
+        Reply::json(409, &json!({"error": "sandbox_not_ready"}).to_string()),
+    )]);
+    let refused = Hippius::against(&home, &server)
+        .run(&["sandbox", "stop", SBX, "--yes"])
+        .fails(1, "conflict");
+    let message = refused["message"].as_str().expect("message");
+    assert!(
+        message.starts_with(&format!("cannot pause the sandbox `{SBX}`: ")),
+        "{message}"
+    );
+    assert!(message.contains("sandbox_not_ready"), "{message}");
+}
+
 fn verify_persistent_sandbox_start(home: &Home, pk_hex: &str) {
     let empty_srv = Server::start(vec![]);
     // 3. `start` requires `--yes`, supports `--no-wait`, and polls `starting` -> `ready` by default.
