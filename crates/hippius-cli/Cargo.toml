@@ -32,6 +32,9 @@ rustix = { workspace = true, features = ["system", "termios"] }
 # (`Serialize`, `Deserialize`). Already in the tree, through the library.
 serde.workspace = true
 serde_json.workspace = true
+# `hippius sandbox create` reports the launch it may have sent when SIGINT or SIGTERM ends it
+# (src/interrupt.rs; the workspace manifest says why this crate).
+signal-hook.workspace = true
 tar.workspace = true
 # The token typed at that prompt, and a hotkey phrase, are cleared from memory. Already in
 # the tree, through the library.

@@ -10,6 +10,10 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `@hippius/mcp` (`sdk/mcp`): the README gives `brew install thenervelab/tap/hippius` again, now that the tap publishes the `hippius` formula, and the launcher's install hint names it after `pip install -U hippius`.
 
+### Fixed
+
+- `hippius sandbox create` no longer exits silently when SIGINT (Ctrl-C) or SIGTERM ends it after its launch may have been sent, which left a billed sandbox with no id. Before the launch answer, it prints an `unavailable` error with `side_effects: partial`, the `--idempotency-key` in `details` when one was given, and a hint naming `hippius sandbox list` and a repeat with the same key, which the API deduplicates on; during the wait, it prints the launch answer on stdout and a `partial_failure` naming the sandbox. Then it dies by the same signal, as the default action would, so a shell loop stops. An interrupt before the launch is sent, a signal ignored when `hippius` started (on Linux), SIGHUP, `--dry-run`, and every other command are unchanged. `TENETS.md` tenet 4 names this one signal handler. New dependency: `signal-hook` (no default features; `iterator`) ([#228](https://github.com/thenervelab/hippius-cli/issues/228)).
+
 ## [0.31.0] - 2026-12-16
 
 The drive extension is now `hippius-drive`, installed with `hippius drive install`; `hippius` enforces its `min_host` (`hippius-drive` 0.4.0 needs 0.31.0); the extension contract's environment variables are renamed to `HIPPIUS_EXT_*`; and the Homebrew drive formula is gone. The breaking changes touch only pre-release builds of the extension, since none was ever released.

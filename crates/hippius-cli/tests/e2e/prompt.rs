@@ -1227,3 +1227,54 @@ fn a_halpha_buy_started_while_the_question_waited_blocks_this_one() {
         ]
     );
 }
+
+/// A signal before `hippius sandbox create` sends its launch, here at its question, ends it the
+/// default way (#228): nothing is sent, no owner key is made, and nothing more is printed.
+/// SIGTERM, not SIGINT: a test runner started in the background ignores SIGINT, and so would
+/// this run.
+#[test]
+fn a_signal_at_the_sandbox_launch_question_sends_nothing() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let home = Home::new();
+    let server = Server::start(Vec::new());
+    let (master, terminal) = pty();
+    let side = || Stdio::from(terminal.try_clone().expect("clone the terminal side"));
+    let args = ["--output", "text", "sandbox", "create"];
+    let mut command = common::command(&home);
+    command
+        .env("HIPPIUS_API_URL", server.url())
+        .env("HIPPIUS_TOKEN", TOKEN)
+        .env("HIPPIUS_TOKEN_ORIGIN", server.url())
+        .args(args)
+        .stdin(side())
+        .stdout(side())
+        .stderr(side());
+    let mut child = command.spawn().expect("spawn hippius");
+    drop(command);
+    let keyboard = File::from(master);
+    let screen = Screen::read(&keyboard);
+    let asked = screen.wait_until(
+        "the launch question",
+        |shown| shown.contains("continue? [y/N] "),
+        || child.try_wait().expect("poll hippius").is_some(),
+    );
+    assert!(asked, "{:?}", screen.text());
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&child),
+        rustix::process::Signal::TERM,
+    )
+    .expect("signal hippius");
+    let output = common::finish(child, None, &args);
+    let shown = screen.close();
+    drop(terminal);
+    assert_eq!(output.status.signal(), Some(15), "{shown:?}");
+    assert!(shown.ends_with("continue? [y/N] "), "{shown:?}");
+    assert!(server.requests().is_empty());
+    assert!(
+        !home
+            .path()
+            .join(".config/hippius/sandbox_owner.key")
+            .exists()
+    );
+}

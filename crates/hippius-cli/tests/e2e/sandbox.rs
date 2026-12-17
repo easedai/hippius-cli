@@ -208,6 +208,165 @@ fn create_trial_daily_launch_cap_is_not_retryable() {
     assert!(!hint.contains("wait a minute"), "{hint}");
 }
 
+/// Ctrl-C while the launch waits for its answer (#228): the launch may have gone through, so
+/// the run says so on stderr, with the idempotency key the API deduplicates on, then dies by the
+/// signal as the default action would, so a shell loop stops too; SIGTERM the same.
+#[test]
+fn create_interrupted_before_the_launch_answer_says_it_may_have_launched() {
+    let home = Home::new();
+    let srv = Server::start(vec![route_of(
+        &sandboxes::SANDBOX_CREATE,
+        [],
+        Reply::never(),
+    )]);
+    let args = [
+        "sandbox",
+        "create",
+        "--idempotency-key",
+        "idem-int-1",
+        "--yes",
+    ];
+    let run =
+        Hippius::against(&home, &srv).run_signalled(&args, &srv, 1, rustix::process::Signal::INT);
+    run.assert_ended_by(rustix::process::Signal::INT);
+    assert_eq!(run.stdout(), "");
+    let err: Value = serde_json::from_str(run.stderr()).expect("one JSON error object");
+    let err = &err["error"];
+    assert_eq!(err["code"], json!("unavailable"));
+    assert_eq!(err["side_effects"], json!("partial"));
+    assert_eq!(err["retryable"], json!(false));
+    assert_eq!(err["http_status"], Value::Null);
+    assert_eq!(err["details"], json!({"idempotency_key": "idem-int-1"}));
+    let message = err["message"].as_str().unwrap();
+    assert!(
+        message.contains("a sandbox may have been launched"),
+        "{message}"
+    );
+    assert_eq!(
+        err["hint"],
+        json!(
+            "run `hippius sandbox list` to see whether it was launched before running the \
+             command again with the same `--idempotency-key idem-int-1`, which the API \
+             deduplicates on"
+        )
+    );
+    assert_eq!(
+        srv.only_request().header("idempotency-key"),
+        Some("idem-int-1")
+    );
+
+    // Text mode, SIGTERM, and no key: the hint checks before launching again.
+    let srv = Server::start(vec![route_of(
+        &sandboxes::SANDBOX_CREATE,
+        [],
+        Reply::never(),
+    )]);
+    let args = ["--output", "text", "sandbox", "create", "--yes"];
+    let run =
+        Hippius::against(&home, &srv).run_signalled(&args, &srv, 1, rustix::process::Signal::TERM);
+    run.assert_ended_by(rustix::process::Signal::TERM);
+    assert_eq!(run.stdout(), "");
+    assert_eq!(
+        run.stderr(),
+        "error: the run was interrupted after the sandbox launch was sent and before its answer \
+         came, so a sandbox may have been launched and billed\nhint: run `hippius sandbox list` \
+         to see whether it was launched before running the command again\n"
+    );
+}
+
+/// A SIGINT ignored when `hippius` started, as in a background job, stays ignored after the
+/// launch is sent: the handler catches SIGTERM only, which still reports the launch. Linux only:
+/// elsewhere `hippius` cannot read the disposition (src/interrupt.rs).
+#[cfg(target_os = "linux")]
+#[test]
+fn create_leaves_a_sigint_ignored_at_start_ignored() {
+    let home = Home::new();
+    let srv = Server::start(vec![route_of(
+        &sandboxes::SANDBOX_CREATE,
+        [],
+        Reply::never(),
+    )]);
+    // `sh` sets SIGINT to ignored, and `exec` keeps that for `hippius`.
+    let mut command = crate::common::command_at(std::path::Path::new("/bin/sh"), &home);
+    command
+        .args([
+            "-c",
+            "trap '' INT; exec \"$0\" \"$@\"",
+            env!("CARGO_BIN_EXE_hippius"),
+            "sandbox",
+            "create",
+            "--yes",
+        ])
+        .env("HIPPIUS_API_URL", srv.url())
+        .env("HIPPIUS_TOKEN", crate::common::TOKEN)
+        .env("HIPPIUS_TOKEN_ORIGIN", srv.url())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().expect("spawn hippius");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while srv.requests().is_empty() {
+        assert!(std::time::Instant::now() < deadline, "no launch was sent");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let pid = rustix::process::Pid::from_child(&child);
+    rustix::process::kill_process(pid, rustix::process::Signal::INT).expect("signal hippius");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        child.try_wait().expect("poll hippius").is_none(),
+        "an ignored SIGINT ended the run"
+    );
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("signal hippius");
+    let output = crate::common::finish(child, None, &["sandbox", "create", "--yes"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    crate::common::assert_ended_by(output.status, rustix::process::Signal::TERM, &stderr);
+    let err: Value = serde_json::from_str(&stderr).expect("one JSON error object");
+    assert_eq!(err["error"]["code"], json!("unavailable"));
+}
+
+/// Ctrl-C during the wait for `ready` (#228): the launch answer goes to stdout, so the id is
+/// not lost, beside a `partial_failure` that names the sandbox, and the run dies by SIGINT.
+#[test]
+fn create_interrupted_while_waiting_prints_the_launched_sandbox() {
+    let home = Home::new();
+    let launched = sandbox_json(SBX, "pending", &"aa".repeat(32), false, "");
+    let srv = Server::start(vec![
+        route_of(&sandboxes::SANDBOX_CREATE, [], Reply::json(201, &launched)),
+        route_of(
+            &sandboxes::SANDBOX,
+            [&SBX],
+            Reply::json(
+                200,
+                &sandbox_json(SBX, "booting", &"aa".repeat(32), false, ""),
+            ),
+        ),
+    ]);
+    let args = ["sandbox", "create", "--wait", "--yes"];
+    let run =
+        Hippius::against(&home, &srv).run_signalled(&args, &srv, 2, rustix::process::Signal::INT);
+    run.assert_ended_by(rustix::process::Signal::INT);
+    assert_eq!(
+        run.json(),
+        serde_json::from_str::<Value>(&launched).unwrap()
+    );
+    let err: Value = serde_json::from_str(run.stderr()).expect("one JSON error object");
+    let err = &err["error"];
+    assert_eq!(err["code"], json!("partial_failure"));
+    assert_eq!(err["side_effects"], json!("partial"));
+    assert_eq!(
+        err["message"],
+        json!(format!(
+            "the run was interrupted after it launched the sandbox `{SBX}`, which runs and is \
+             billed until it expires or is deleted"
+        ))
+    );
+    assert_eq!(
+        err["hint"],
+        json!(format!(
+            "run `hippius sandbox get {SBX}` to see where the sandbox stands"
+        ))
+    );
+}
+
 #[test]
 fn create_auto_generates_owner_key_polls_until_ready_and_gates_setup_notes() {
     let home = Home::new();

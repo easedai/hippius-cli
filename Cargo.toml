@@ -96,6 +96,11 @@ schnorrkel = { version = "0.11.5", default-features = false, features = ["std", 
 # never through tar's own unpack.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 tar = { version = "0.4.44", default-features = false }
+# `hippius sandbox create` prints the launch it may have sent when SIGINT or SIGTERM ends it
+# (crates/hippius-cli/src/interrupt.rs). std cannot catch a signal and `unsafe_code` is
+# forbidden, so the handler is signal-hook's safe self-pipe iterator. iterator: that API; no
+# extended-siginfo, which builds C. libc is already in the tree.
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 # Tests only: the script tests read the workflows, the release action and dependabot.yml as
 # YAML, so they check jobs, steps and commands rather than text at a given indentation. Pure
 # Rust; without default features it takes no encoding_rs, which only decodes input that is
@@ -139,8 +144,9 @@ unused_extern_crates = "warn"
 unused_import_braces = "warn"
 # The edition 2024 default, stated so it holds whatever the edition.
 static_mut_refs = "deny"
-# Declare every custom cfg here, so a typo in a cfg name warns. The code uses none today.
-unexpected_cfgs = { level = "warn", check-cfg = [] }
+# Declare every custom cfg here, so a typo in a cfg name warns. `coverage`: set by cargo-llvm-cov;
+# crates/hippius-cli/src/interrupt.rs exits instead of dying by a signal under it.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "deny"

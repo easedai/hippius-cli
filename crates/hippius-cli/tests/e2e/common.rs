@@ -886,7 +886,36 @@ impl Hippius {
         self
     }
 
-    pub(crate) fn run(mut self, args: &[&str]) -> Run {
+    pub(crate) fn run(self, args: &[&str]) -> Run {
+        self.run_with(args, |_| {})
+    }
+
+    /// [`Hippius::run`], sending `signal` to `hippius` once `server` holds `sent` requests, as a
+    /// Ctrl-C (SIGINT) or a supervisor's SIGTERM ends a run while it waits on the API.
+    pub(crate) fn run_signalled(
+        self,
+        args: &[&str],
+        server: &Server,
+        sent: usize,
+        signal: rustix::process::Signal,
+    ) -> Run {
+        self.run_with(args, |child| {
+            let deadline = std::time::Instant::now() + watchdog::RUN_DEADLINE;
+            while server.requests().len() < sent {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "hippius sent {:?}, not {sent} requests",
+                    server.requests()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            rustix::process::kill_process(rustix::process::Pid::from_child(child), signal)
+                .expect("signal hippius");
+        })
+    }
+
+    /// [`Hippius::run`], calling `during` with the running `hippius` before waiting for it.
+    fn run_with(mut self, args: &[&str], during: impl FnOnce(&std::process::Child)) -> Run {
         // Resolved before the run, which may rewrite the config file.
         let expected = self.server.as_ref().map(|server| {
             let sent_before = snapshot(&server.requests).len();
@@ -899,6 +928,7 @@ impl Hippius {
             self.command.stdin(Stdio::piped());
         }
         let child = self.command.spawn().expect("spawn hippius");
+        during(&child);
         let run = Run(check_output(finish(child, self.stdin.take(), args)));
         if let Some((server, sent_before, expected)) = expected {
             for request in &snapshot(&server.requests)[sent_before..] {
@@ -1186,12 +1216,34 @@ pub(crate) fn assert_no_secret_in(text: &str) {
     assert_no_phrase(text, "the output");
 }
 
+/// Asserts that `status` is the end by `signal` ([`Run::assert_ended_by`]).
+pub(crate) fn assert_ended_by(
+    status: std::process::ExitStatus,
+    signal: rustix::process::Signal,
+    stderr: &str,
+) {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    if cfg!(coverage) {
+        assert_eq!(status.code(), Some(128 + signal.as_raw()), "{stderr}");
+    } else {
+        assert_eq!(status.signal(), Some(signal.as_raw()), "{stderr}");
+    }
+}
+
 /// The result of one `hippius` run.
 pub(crate) struct Run(Output);
 
 impl Run {
     pub(crate) fn code(&self) -> Option<i32> {
         self.0.status.code()
+    }
+
+    /// Asserts that the run ended by `signal`, as its default action ends a process. Under
+    /// `cargo llvm-cov` (`cfg(coverage)`), `hippius` exits with `128 +` its number instead, the
+    /// status a shell reports for it, so the run still writes its coverage profile.
+    pub(crate) fn assert_ended_by(&self, signal: rustix::process::Signal) {
+        assert_ended_by(self.0.status, signal, self.stderr());
     }
 
     pub(crate) fn stdout(&self) -> &str {

@@ -18,6 +18,7 @@ mod commands;
 mod context;
 mod extensions;
 mod hidden;
+mod interrupt;
 mod output;
 mod run;
 mod spec;
