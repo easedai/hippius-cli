@@ -246,9 +246,9 @@ mod tests {
     #[test]
     #[ignore = "a child process of the test below runs it"]
     fn child_drops_its_guard_right_after_a_real_sigint() {
-        let Some(_) = std::env::var_os(CHILD) else {
-            return;
-        };
+        // Run by hand (`--ignored`), it would end the test run by SIGINT.
+        let child = std::env::var_os(CHILD);
+        assert!(child.is_some(), "only its parent test runs it");
         let error = Error::new(hippius::Failure::Unavailable, "the armed report")
             .with_side_effects(hippius::SideEffects::Partial);
         let armed = report_on_signal(Mode::Json, error);
