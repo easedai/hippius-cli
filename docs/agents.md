@@ -17,7 +17,7 @@ hippius s3 buckets --help            # the verbs of one resource
 hippius s3 buckets create --help     # one command: what it sends, reads first, refuses; examples
 ```
 
-`hippius schema` gives the same tree as JSON. Pass a path to keep it small: `hippius schema s3 buckets` lists only the commands under it, each with its `about` line, `effect` (`read_only`, `idempotent`, or `non_idempotent`), `confirmation`, `guards`, `args`, and `flags`. The whole document is large; don't read it unfiltered.
+`hippius schema` gives the same tree as JSON. Pass a path, as the whole document is large: `hippius schema s3 buckets` lists only the commands under it, each with its `about` line, `effect` (`read_only`, `idempotent`, or `non_idempotent`), `confirmation`, `guards`, `args`, and `flags`.
 
 A wrong guess is cheap: an unknown name exits 2 `usage`, and the message lists the names that exist there.
 
@@ -61,7 +61,7 @@ A failure prints one JSON object as the last line of stderr: `{"error":{"code","
 
 When a failed command still printed a document on stdout, keep it: it is what was done, and may hold a new id or a one-time secret. When `side_effects` is `partial`, read the resource before running the write again; it may have happened. `hippius` never retries on its own.
 
-A signal ends `hippius` the default way (exit 130 for Ctrl-C, 143 for SIGTERM). Once its launch may have been sent, `hippius sandbox create` or `hippius sandbox convert-to-vm` first prints an `unavailable` error with `side_effects` `partial` (no answer yet) or a `partial_failure` with the launch answer or the new VM's `vm_id` on stdout, then dies by the signal. A sandbox or VM may be running and billed: follow the hint, which names `hippius sandbox list` or `hippius compute vms list` and the delete, before launching again.
+A signal ends `hippius` the default way (exit 130 for Ctrl-C, 143 for SIGTERM). Once its launch may have been sent, `hippius sandbox create` or `hippius sandbox convert-to-vm` first prints an `unavailable` error with `side_effects` `partial` (no answer yet) or a `partial_failure` with the launch answer or the VM's `vm_id` on stdout, then dies by the signal; `convert-to-vm` also removes its plaintext archive. A sandbox or VM may be running and billed: follow the hint before launching again, or repeat a create with its `--idempotency-key`, which the API deduplicates on.
 
 ## Safety rules
 
@@ -101,7 +101,7 @@ hippius support tickets list
 
 ## Read on only when the task needs it
 
-- The product guides at https://docs.hippius.com explain each service with step-by-step recipes (S3, CDN, compute, Hub); its index for agents is https://docs.hippius.com/llms.txt. A group's `--help`, such as `hippius cdn --help`, ends with a `Guide:` line naming the guide page for that group.
+- The guides at https://docs.hippius.com explain each service; their index for agents is https://docs.hippius.com/llms.txt. A group's `--help`, such as `hippius cdn --help`, ends with a `Guide:` line naming the guide page for that group.
 
 - [Accounts, projects, and billing accounts](agents/accounts.md): acting in a shared account or a project, and the `*_scope_unsupported` refusals.
 - [Secrets](agents/secrets.md): S3 and Hub keys, database credentials, and DNS and App Engine secrets.
