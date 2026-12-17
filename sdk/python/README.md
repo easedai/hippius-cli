@@ -45,3 +45,5 @@ with Sandbox.create(template="python-3.12", flavor="nano", ttl=900) as sbx:
     print(job.job_id, job.pid)
     sbx.kill_job(job.job_id)
 ```
+
+The `http.server` above listens on port 8000 inside the sandbox, which the internet cannot reach. To reach it from your machine while it runs, run `hippius sandbox forward <sandbox_id> 8080:8000` and open `http://127.0.0.1:8080/`. The forward carries one request of up to 4 MiB and one answer of up to 16 MiB per connection, within 60 seconds, with no keep-alive, and answers a WebSocket with `501` and a `Host` other than `localhost` or a loopback address with `403`. To serve the internet, convert the sandbox to a VM with `convert_to_vm()`.
