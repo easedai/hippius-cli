@@ -13,6 +13,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `hippius drive install --dry-run` without `--version` gives `version` `"latest"`, which was `null`.
+- Documentation, from a live test of 0.31.0: `docs/agents.md` says that an interrupted `hippius sandbox convert-to-vm` prints no `vm_id` but can leave a billed VM, and a plaintext archive in `/tmp/hippius-promote-*/` ([#239](https://github.com/thenervelab/hippius-cli/issues/239)). The `hippius-sandbox` README says a sandbox's ports are not reachable from the internet and how `hippius sandbox forward` reaches them, within its limits, and the docstring of `convert_to_vm` says what moves to the VM, what it costs, and that `wait=False` needs `skip_files=True`. The PyPI README no longer calls `convert-to-vm` lossless.
 
 ### Fixed
 
