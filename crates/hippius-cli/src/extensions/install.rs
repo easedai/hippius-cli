@@ -1224,10 +1224,11 @@ mod tests {
         assert!(why.contains("(`windows`)"), "{why}");
         let error = unsupported(&super::super::EXTENSIONS[0], "windows x86_64");
         assert_eq!(error.code(), hippius::Code::Usage);
-        assert!(
-            error.message().contains("no frozen build"),
-            "{}",
-            error.message()
+        assert_eq!(
+            error.message(),
+            "the drive extension has no frozen build for this machine (windows x86_64): builds \
+             exist for Linux on `x86_64` and `aarch64` with glibc `2.35` or later, and for macOS \
+             on Apple silicon"
         );
         assert_eq!(
             error.hint().unwrap(),
