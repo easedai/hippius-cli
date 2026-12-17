@@ -275,7 +275,9 @@ fn create_interrupted_before_the_launch_answer_says_it_may_have_launched() {
 }
 
 /// A SIGINT ignored when `hippius` started, as in a background job, stays ignored after the
-/// launch is sent: the handler catches SIGTERM only, which still reports the launch.
+/// launch is sent: the handler catches SIGTERM only, which still reports the launch. Linux only:
+/// elsewhere `hippius` cannot read the disposition (src/interrupt.rs).
+#[cfg(target_os = "linux")]
 #[test]
 fn create_leaves_a_sigint_ignored_at_start_ignored() {
     let home = Home::new();

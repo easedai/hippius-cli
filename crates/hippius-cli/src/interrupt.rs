@@ -7,8 +7,8 @@
 //! sent nothing. After it, the signal prints the failure armed last, its record of what was done
 //! on stdout included, and then `hippius` dies by that same signal, as the default action would,
 //! so a shell loop or a supervisor sees the interrupt and stops. A signal that was ignored when
-//! `hippius` started (a background job's SIGINT, a `nohup`) stays ignored, and SIGHUP is never
-//! caught.
+//! `hippius` started (a background job's SIGINT, a `nohup`) stays ignored on Linux, and SIGHUP is
+//! never caught.
 
 use std::sync::{Mutex, Once, PoisonError};
 
@@ -26,7 +26,7 @@ static WATCH: Once = Once::new();
 
 /// Until the guard it returns is dropped, SIGINT or SIGTERM prints `error` as
 /// [`output::failure`] prints it, then ends `hippius` by the signal. A later call replaces
-/// `error`. A signal ignored when `hippius` started is left ignored; when the handler cannot be
+/// `error`. A signal ignored when `hippius` started is left ignored on Linux; when the handler cannot be
 /// installed, the signals keep their default action, as before.
 pub(crate) fn report_on_signal(mode: Mode, error: Error) -> Armed {
     *REPORT.lock().unwrap_or_else(PoisonError::into_inner) = Some((mode, error));
@@ -106,18 +106,12 @@ fn ignored_signals() -> u64 {
         .unwrap_or(0)
 }
 
-/// The signals this process ignores, as a mask ([`is_set`]): what `ps -o sigignore=` says of it,
-/// in hex, or none when that cannot be read.
+/// No signal reads as ignored where `/proc` is missing (macOS): std and the safe crates cannot
+/// read a signal's disposition, and macOS's `ps -o sigignore=` does not report it, so there an
+/// ignored SIGINT or SIGTERM is caught once the launch is sent.
 #[cfg(not(target_os = "linux"))]
 fn ignored_signals() -> u64 {
-    std::process::Command::new("/bin/ps")
-        .args(["-o", "sigignore=", "-p", &std::process::id().to_string()])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .and_then(|out| u64::from_str_radix(String::from_utf8_lossy(&out.stdout).trim(), 16).ok())
-        .unwrap_or(0)
+    0
 }
 
 /// The mask of the `SigIgn:` line of a `/proc/<pid>/status` document.
