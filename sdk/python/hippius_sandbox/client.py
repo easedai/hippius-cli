@@ -847,7 +847,14 @@ class Sandbox:
         wait: bool = True,
         wait_timeout: int | None = None,
     ) -> dict[str, Any]:
-        """Promote this sandbox into a full persistent VM via `hippius sandbox convert-to-vm`."""
+        """Promote this sandbox into a full persistent VM via `hippius sandbox convert-to-vm`.
+
+        Moves `/workspace` and `/home/sandbox`, as an archive of at most 512 MiB; not `/tmp`,
+        detached jobs, or the sandbox's `env` secrets. Without `flavor`, a `nano` sandbox becomes
+        a `small` VM, billed until it is deleted. `wait=False` requires `skip_files=True`.
+        Interrupting the call can leave the VM running, billed, with no `vm_id` returned, and a
+        plaintext archive under `/tmp/hippius-promote-<uuid>/`.
+        """
         args: list[str] = ["sandbox", "convert-to-vm", "--yes", *self._workload_flags()]
         if name is not None:
             checked_name = _validate_non_flag_str(name, "name", allow_spaces=True)
