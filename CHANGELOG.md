@@ -13,6 +13,7 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `hippius drive install --dry-run` without `--version` gives `version` `"latest"`, which was `null`.
+- `hippius drive install` on a machine with no frozen build (Windows, Intel macOS, Linux without glibc 2.35) still exits 2 `usage`, but its message says no frozen build exists for this machine and lists the platforms that have one, and its hint names the source to build `hippius-drive` from, https://github.com/thenervelab/hippius-drive-sdk, in place of `pip install hippius-drive`: that package is not published on PyPI. `TENETS.md` tenet 1 and `docs/agents/drive.md` say the same ([#231](https://github.com/thenervelab/hippius-cli/issues/231)).
 
 ## [0.31.1] - 2026-12-17
 
