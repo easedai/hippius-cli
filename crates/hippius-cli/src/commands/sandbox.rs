@@ -1058,16 +1058,15 @@ fn stop_sandbox(ctx: &Context<'_>, args: &SandboxStop) -> Result<Printed> {
         .map_err(|err| not_persistent_stop_error(err, id))
 }
 
-/// Rewords the API's `sandbox_not_persistent` refusal of a stop: only a persistent sandbox
-/// keeps a disk to pause with, so the message says that this one has none, whatever the
-/// status code that carried it. The slug is read from `error` and `code`, as compute
-/// refusals carry it, and from `detail`.
+/// Rewords the API's refusal of a stop of a sandbox that is not persistent: only a persistent
+/// sandbox keeps a disk to pause with, so the message says that this one has none. The live API
+/// (2026-12-17) answers 409 `{"error": "sandbox_not_persistent", "code":
+/// "sandbox_not_persistent", "detail": "Only persistent sandboxes can be paused..."}`; the slug
+/// is matched in `error` or `code`, whatever the status that carries it.
 fn not_persistent_stop_error(error: Error, id: &SandboxId) -> Error {
-    const SLUG: &str = "sandbox_not_persistent";
-    let said = error.details().is_some_and(|details| {
-        view_of::<compute::Refusal>(details).is(SLUG)
-            || details.get("detail").and_then(Value::as_str) == Some(SLUG)
-    });
+    let said = error
+        .details()
+        .is_some_and(|details| view_of::<compute::Refusal>(details).is("sandbox_not_persistent"));
     if !said {
         return error;
     }

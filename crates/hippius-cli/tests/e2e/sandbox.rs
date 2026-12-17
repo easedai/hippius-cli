@@ -1596,15 +1596,23 @@ fn persistent_sandbox_create_stop_and_start_lifecycle() {
 }
 
 /// hippius-cli#240: the API's `sandbox_not_persistent` refusal of a stop says the sandbox is
-/// not persistent and has no disk to keep, whichever field and status carry the slug; any
+/// not persistent and has no disk to keep, whichever slug field and status carry it; any
 /// other refusal keeps the API's words.
 #[test]
 fn stop_of_a_sandbox_that_is_not_persistent_says_it_has_no_disk_to_keep() {
     let home = Home::new();
     for (status, body) in [
+        // The live API's answer, 2026-12-17; its `detail` was seen cut short after "pa".
+        (
+            409,
+            json!({
+                "error": "sandbox_not_persistent",
+                "code": "sandbox_not_persistent",
+                "detail": "Only persistent sandboxes can be paused.",
+            }),
+        ),
         (409, json!({"error": "sandbox_not_persistent"})),
         (400, json!({"code": "sandbox_not_persistent", "error": "x"})),
-        (400, json!({"detail": "sandbox_not_persistent"})),
     ] {
         let server = Server::start(vec![route_of(
             &sandboxes::SANDBOX_STOP,
