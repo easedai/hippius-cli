@@ -6,6 +6,14 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `hippius drive install` says more about what it did. Its result gains `was`, the version `current` pointed at before (`null` if none), and `changed`, whether `current` now points at another version; a run at the version already installed (`changed: false`) adds a `note` that it re-verified and replaced the files with the same release. Its `--dry-run` gains a `note` that nothing was downloaded: the newest release is chosen at install time, and a pinned version is not checked to exist (a missing one fails the install with 1 `not_found`). `hippius drive install --help` says the same. No exit code or behaviour changes.
+
+### Changed
+
+- `hippius drive install --dry-run` without `--version` gives `version` `"latest"`, which was `null`.
+
 ## [0.31.1] - 2026-12-17
 
 `hippius sandbox create` reports a launch that SIGINT or SIGTERM interrupts, then dies by the signal; the `@hippius/mcp` README and install hint name the Homebrew `hippius` formula again.
